@@ -35,6 +35,7 @@ import {
 import { SlackDirectory, slackAuthorTrust } from "./author";
 import { adapterHome, type LoadedSlackAdapterConfig, loadSlackAdapterConfig } from "./config";
 import { SlackFileShares } from "./file-shares";
+import { INBOUND_FILE_SWEEP_INTERVAL_MS, SlackInboundFiles, slackInboundFilesDir } from "./inbound-files";
 import { describePanelResponse, type SlackBlockAction } from "./interactions";
 import { type LiveMessage, LiveReplyTracker } from "./live-reply";
 
@@ -926,7 +927,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		}
 	}
 
-	async canTranscribe(origin: OriginRef, engagement: EngagementContext): Promise<boolean> {
+	async wouldEngage(origin: OriginRef, engagement: EngagementContext): Promise<boolean> {
 		// A failed optional probe must not disconnect the client before chat.send.
 		try {
 			const client = this.#client;
@@ -1214,6 +1215,10 @@ export async function startSlackAdapter(
 		voiceFetch?: typeof fetch;
 		/** Relay ticket exchange transport; defaults to global fetch. */
 		relayFetch?: (input: string, init?: RequestInit) => Promise<Response>;
+		/** Slack file transport for `inboundFiles`. */
+		fileFetch?: typeof fetch;
+		/** Where `inboundFiles` are saved; defaults to a directory under the adapter home. */
+		inboundFilesDir?: string;
 		recoveryCursorPath?: string;
 		now?: () => number;
 		connectGateway?: (gateway: ReconnectingGateway) => Promise<void>;
@@ -1325,6 +1330,31 @@ export async function startSlackAdapter(
 		(files ?? []).some(isSlackNativeImage)
 			? imageBudget.run(() => prepareSlackImages(files, config.botToken, ports.imageFetch))
 			: prepareSlackImages(files, config.botToken, ports.imageFetch);
+	const inboundFiles =
+		config.inboundFiles === true
+			? new SlackInboundFiles({
+					directory: ports.inboundFilesDir ?? slackInboundFilesDir(adapterHome()),
+					botToken: config.botToken,
+					...(ports.fileFetch ? { fetch: ports.fileFetch } : {}),
+					log: (line) => log.error(line),
+				})
+			: undefined;
+	if (inboundFiles) {
+		void inboundFiles.sweep();
+		// Retention must also hold for an adapter that receives no further files.
+		setInterval(() => void inboundFiles.sweep(), INBOUND_FILE_SWEEP_INTERVAL_MS).unref();
+	}
+	/** Lines naming the saved files, or none when the gateway would not answer this message anyway. */
+	const saveInboundFiles = async (
+		message: SlackInboundMessage,
+		origin: OriginRef,
+		engagement: EngagementContext,
+		retryBudget: boolean,
+	): Promise<readonly string[]> => {
+		if (!inboundFiles || !SlackInboundFiles.wants(message.files)) return [];
+		if (!(await gateway.wouldEngage(origin, engagement))) return [];
+		return inboundFiles.save(message.files, { retryBudget });
+	};
 	const prepareVoiceInbound = async (
 		message: SlackInboundMessage,
 		rendered: string,
@@ -1333,7 +1363,7 @@ export async function startSlackAdapter(
 		engagement: EngagementContext,
 	): Promise<{ readonly text: string; readonly voice: boolean }> => {
 		const clip = command === undefined && config.voice ? firstSlackVoiceClip(message.files) : undefined;
-		if (!clip || !config.voice || !(await gateway.canTranscribe(origin, engagement)))
+		if (!clip || !config.voice || !(await gateway.wouldEngage(origin, engagement)))
 			return { text: rendered, voice: false };
 		return {
 			text: withTranscript(
@@ -1635,13 +1665,14 @@ export async function startSlackAdapter(
 					sent = await gateway.requestPrepared(
 						messageId,
 						async () => {
+							const saved = await saveInboundFiles(message, origin, engagement, false);
 							prepared = await prepareImages(message.files);
 							const spoken = await prepareVoiceInbound(message, rendered, command, origin, engagement);
 							voice = spoken.voice;
 							return gateway.requestRecovered(
 								messageId,
 								origin,
-								spoken.text,
+								[spoken.text, ...saved].join("\n"),
 								engagement,
 								timestamp(message.ts),
 								prepared.images,
@@ -1803,6 +1834,7 @@ export async function startSlackAdapter(
 			// watched get answered hours ago (live, 2026-09-17).
 			try {
 				sent = await gateway.requestPrepared(messageId, async () => {
+					const saved = stale ? [] : await saveInboundFiles(message, origin, engagement, true);
 					prepared = await prepareImages(message.files);
 					let outbound = text;
 					if (mayStillArriveLive) {
@@ -1813,7 +1845,7 @@ export async function startSlackAdapter(
 					return gateway.requestRecovered(
 						messageId,
 						origin,
-						outbound,
+						[outbound, ...saved].join("\n"),
 						stale ? { ...engagement, contextOnly: true } : engagement,
 						timestamp(message.ts),
 						prepared.images,

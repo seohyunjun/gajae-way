@@ -655,6 +655,8 @@ async function fixture(
 		readonly autoRecover?: boolean;
 		readonly now?: () => number;
 		readonly imageFetch?: ImageFetch;
+		readonly fileFetch?: typeof fetch;
+		readonly inboundFilesDir?: string;
 		readonly recoveryCursorPath?: string;
 	} = {},
 ) {
@@ -674,10 +676,13 @@ async function fixture(
 			configPath: "test",
 			gatewaySocket: `/tmp/slack-missing-${crypto.randomUUID()}.sock`,
 			...(channels ? { channels } : {}),
+			...(options.inboundFilesDir ? { inboundFiles: true } : {}),
 		},
 		{
 			api,
 			connectGateway: async () => {},
+			...(options.inboundFilesDir ? { inboundFilesDir: options.inboundFilesDir } : {}),
+			...(options.fileFetch ? { fileFetch: options.fileFetch } : {}),
 			recoveryCursorPath,
 			now: options.now ?? (() => 1_700_000_100_000),
 			log: { log: (line) => logs.push(String(line)), error: (line) => logs.push(String(line)) },
@@ -3310,5 +3315,51 @@ test("Slack recovery states author trust: every author is classified, a failed l
 	} finally {
 		f.socket.stop();
 		f.recovery.stop();
+	}
+});
+
+test("Slack saves opted-in files only for messages the gateway would answer", async () => {
+	const { rm } = await import("node:fs/promises");
+	const inboundFilesDir = join(tmpdir(), `slack-files-${crypto.randomUUID()}`);
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			inboundFilesDir,
+			fileFetch: (async () => {
+				downloads++;
+				return new Response("hello");
+			}) as unknown as typeof fetch,
+		},
+	);
+	const file = {
+		id: "F0000001",
+		name: "notes.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/notes.txt",
+	};
+	const saved = `[file saved · id F0000001 · ${join(inboundFilesDir, "F0000001", "notes.txt")}]`;
+	try {
+		f.client.engaged = false;
+		await f.event({ ...inbound({ ts: "1700000001.000001", text: "ignored", files: [file] }) });
+		expect(downloads).toBe(0);
+		expect(chatSends(f.client).at(-1)?.text).not.toContain("file saved");
+
+		f.client.engaged = true;
+		await f.event({ ...inbound({ ts: "1700000003.000001", text: "read this", files: [file] }) });
+		expect(downloads).toBe(1);
+		expect(chatSends(f.client).at(-1)?.text).toEndWith(`\n${saved}`);
+
+		f.api.history.C1 = [
+			{ type: "message", user: "U1", ts: "1700000040.000001", text: "while you were away", files: [file] },
+		];
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(chatSends(f.client).at(-1)?.text).toStartWith("while you were away");
+		expect(chatSends(f.client).at(-1)?.text).toEndWith(saved);
+	} finally {
+		f.socket.stop();
+		await rm(inboundFilesDir, { recursive: true, force: true });
 	}
 });
