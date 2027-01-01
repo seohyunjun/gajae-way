@@ -62,6 +62,8 @@ export type PromptStatusBody = {
 export type StatusReport = {
 	readonly operationRef: string;
 	readonly status: PromptStatusBody;
+	/** The turn was stopped before its prompt reached the engine, so nothing of it was read. */
+	readonly neverSent?: true;
 	/**
 	 * `summary.completed` is true only for `terminal_ok | failed`. It is a
 	 * convenience projection over reaching a terminal transition, NOT a verdict

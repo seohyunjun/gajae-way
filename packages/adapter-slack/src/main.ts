@@ -228,7 +228,7 @@ export function extractBotCommand(message: SlackInboundMessage, botUserId: strin
 	if (!/^[ \t]+/.test(rest)) return undefined;
 	const command = rest.trim();
 	if (/[\r\n`]/.test(command) || command.includes("<@")) return undefined;
-	return /^\/(?:new|reset|model|monitor|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
+	return /^\/(?:new|reset|stop|model|monitor|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
 		? command.replace(/^(\S+)[ \t]+/, "$1 ")
 		: undefined;
 }
@@ -2158,7 +2158,7 @@ export const SLACK_USAGE = [
 ].join("\n");
 export const USAGE_EXIT_CODE = 2;
 /** Every command the gateway implements as a chat command; anything else is refused here. */
-const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/restart", "/model", "/monitor"]);
+const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/stop", "/restart", "/model", "/monitor"]);
 /** A clean recovery pass younger than this is not repeated for a short blip. */
 export const RECOVERY_RECENT_PASS_MS = 60_000;
 /** An outage at least this long always earns a fresh recovery pass. */
@@ -2205,6 +2205,8 @@ export function slashCommandAck(command: string, sent: Pick<RecoveredSend, "verd
 	// `/model` neither resets the session nor restarts anything: it reads or rebinds
 	// the model for this conversation and the gateway answers with the selection.
 	if (command === "/model") return "🦞 model command accepted";
+	// The gateway posts whether anything was actually running.
+	if (command === "/stop") return "🦞 stop command accepted";
 	if (command === "/monitor") return "🦞 monitor command accepted";
 	return "🦞 session reset";
 }

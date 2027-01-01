@@ -102,7 +102,7 @@ class Gateway implements GatewayClientLike {
 test("Slack raw bot commands preserve arguments and author without creating a top-level thread", async () => {
 	const f = await fixture();
 	try {
-		for (const [index, command] of ["/new", "/reset", "/model provider/model", "/restart"].entries()) {
+		for (const [index, command] of ["/new", "/reset", "/stop", "/model provider/model", "/restart"].entries()) {
 			await f.event({ ...inbound({ ts: `170000000${index}.000001`, text: `<@UBOT> ${command}` }) });
 			expect(chatSends(f.client).at(-1)).toMatchObject({ origin, text: command, engagement: { authorId: "U1" } });
 		}
@@ -1991,7 +1991,7 @@ test("Slack adapter stop clears monitor and reconnect timers", async () => {
 	}
 });
 
-for (const command of ["/new", "/reset", "/restart", "/model", "/monitor", "/unknown"])
+for (const command of ["/new", "/reset", "/stop", "/restart", "/model", "/monitor", "/unknown"])
 	test(`Slack slash ${command} delegates authorization and responds honestly`, async () => {
 		const f = await fixture();
 		try {
@@ -2020,7 +2020,9 @@ for (const command of ["/new", "/reset", "/restart", "/model", "/monitor", "/unk
 											? "🦞 model command accepted"
 											: command === "/monitor"
 												? "🦞 monitor command accepted"
-												: "🦞 session reset"
+												: command === "/stop"
+													? "🦞 stop command accepted"
+													: "🦞 session reset"
 									: "not authorized for session commands here",
 					},
 				]);

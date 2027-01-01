@@ -43,7 +43,9 @@ import {
 	type SessionSendInput,
 	type SessionSteerInput,
 	SessionTerminalError,
+	type StopTurnOutcome,
 	type TerminateHostOutcome,
+	TURN_STOPPED_CODE,
 	type WorkerOutputInput,
 	type WorkerOutputResult,
 } from "./session-port";
@@ -159,6 +161,8 @@ interface CliOperationRecord {
 	errorCode?: string;
 	errorMessage?: string;
 	errorPhase?: string;
+	/** A person stopped this turn: however its process ends short of a reply, that is why. */
+	stopRequested?: boolean;
 	contextUsage?: SessionContextUsage;
 	/** Estimated content bytes for the first context sample after a compaction. */
 	turnAddedBytes?: TurnAddedBytes;
@@ -182,6 +186,7 @@ interface PersistedCliOperation {
 	readonly errorCode?: string;
 	readonly errorMessage?: string;
 	readonly errorPhase?: string;
+	readonly stopRequested?: boolean;
 	readonly contextUsage?: SessionContextUsage;
 	readonly terminationUnconfirmed?: boolean;
 }
@@ -640,7 +645,16 @@ function normalizeStatusReport(
 	opRef: string,
 ): StatusReport {
 	const terminal = record.status === "terminal_ok" || record.status === "failed";
-	const failedCode = `${engine}_turn_failed`;
+	// A killed child reports an exit code, a stream error or a cancelled launch,
+	// whichever it reached first. None of them may be retried or shown as a fault.
+	const failure =
+		record.status === "failed" && record.stopRequested === true
+			? { code: TURN_STOPPED_CODE, message: "stopped by request" }
+			: {
+					code: record.errorCode ?? `${engine}_turn_failed`,
+					message: record.errorMessage ?? `${engine} turn failed`,
+					phase: record.errorPhase,
+				};
 	const body: PromptStatusBody = {
 		status: record.status,
 		commandId: record.commandId,
@@ -654,16 +668,13 @@ function normalizeStatusReport(
 			? { outcome: { reason: record.stopReason ?? "end_turn" } }
 			: record.status === "failed"
 				? {
-						error: {
-							code: record.errorCode ?? failedCode,
-							message: record.errorMessage ?? `${engine} turn failed`,
-						},
+						error: { code: failure.code, message: failure.message },
 						outcome: {
 							kind: "error",
-							reason: record.errorCode ?? failedCode,
-							code: record.errorCode ?? failedCode,
-							message: record.errorMessage ?? `${engine} turn failed`,
-							...(record.errorPhase === undefined ? {} : { phase: record.errorPhase }),
+							reason: failure.code,
+							code: failure.code,
+							message: failure.message,
+							...(failure.phase === undefined ? {} : { phase: failure.phase }),
 						},
 					}
 				: {}),
@@ -671,6 +682,7 @@ function normalizeStatusReport(
 	return {
 		operationRef: opRef,
 		status: body,
+		...(failure.code === TURN_STOPPED_CODE && record.submitted === false ? { neverSent: true } : {}),
 		summaryCompleted: terminal,
 	};
 }
@@ -1410,6 +1422,36 @@ export class CliSessionPort implements SessionPort {
 		return { aborted: false, conditionalUnsupported: true };
 	}
 
+	async stopTurn(input: {
+		readonly sessionId: string;
+		readonly repo: string;
+		readonly opRef: string;
+	}): Promise<StopTurnOutcome> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		await this.#awaitRecovery();
+		this.#database.bindings.assertOwnedSession(
+			input.sessionId,
+			resolve(input.repo || this.#workspace),
+			this.#authority,
+		);
+		const record = this.#operations.get(`${input.sessionId}:${input.opRef}`);
+		const running = () => record?.status === "accepted" || record?.status === "in_flight";
+		if (!record || !running()) return "not_running";
+		// Recorded before the signal, so a gateway that dies in between still settles
+		// the turn as stopped instead of as an interruption.
+		record.stopRequested = true;
+		this.#persistOp(record, { bestEffort: true });
+		// The session runs one turn at a time, so its process is this turn's. The
+		// guard covers a turn that ended while recovery or ownership was checked.
+		const result = await this.terminateHost({
+			sessionId: input.sessionId,
+			repo: input.repo,
+			shouldTerminate: running,
+		});
+		if (result.outcome === "refused" || record.status === "terminal_ok") return "not_running";
+		return result.outcome === "terminating" ? "stopping" : "stopped";
+	}
+
 	async setModel(input: {
 		sessionId: string;
 		repo: string;
@@ -1998,6 +2040,7 @@ export class CliSessionPort implements SessionPort {
 			...(persistedTerminal && record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
 			...(persistedTerminal && record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {}),
 			...(errorPhase === undefined ? {} : { errorPhase }),
+			...(record.stopRequested ? { stopRequested: true } : {}),
 			...(persistedTerminal && record.contextUsage !== undefined ? { contextUsage: record.contextUsage } : {}),
 			...(unconfirmed && record.status === "terminal_ok" ? { terminationUnconfirmed: true } : {}),
 		};
@@ -2247,6 +2290,7 @@ export class CliSessionPort implements SessionPort {
 			errorCode: failure.code,
 			errorMessage: failure.message,
 			...(failure.phase === undefined ? {} : { errorPhase: failure.phase }),
+			...(record.stopRequested ? { stopRequested: true } : {}),
 			...(record.repo === undefined ? {} : { repo: record.repo }),
 			...(record.pid === undefined ? {} : { pid: record.pid }),
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),

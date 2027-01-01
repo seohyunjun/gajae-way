@@ -74,6 +74,7 @@ import {
 	type SessionContextUsage,
 	type SessionExitReceipt,
 	type SessionPort,
+	type StopTurnOutcome,
 	type TerminateHostOutcome,
 } from "./session-port";
 import {
@@ -2519,6 +2520,20 @@ export class PersonaSessionManager {
 		);
 	}
 
+	/**
+	 * `/stop`: ends what this origin is running and keeps its session. The turn
+	 * settles through the ordinary failure path, which then dispatches whatever
+	 * was waiting behind it.
+	 */
+	async stopTurn(originKey: string): Promise<StopTurnOutcome | "unsupported" | "dropped"> {
+		if (this.#stopped) return "not_running";
+		if (!this.port.stopTurn) return "unsupported";
+		const actor = this.#actor(originKey);
+		// Taken now, not when the mailbox gets to it: a message sent after `/stop` is not what it stops.
+		const requestedAt = new Date(this.#now()).toISOString();
+		return (await actor.enqueue(async () => await actor.stopTurn(requestedAt))) ?? "not_running";
+	}
+
 	/** Publish the default for future binds and resume inherited model-refusal holds. */
 	setSessionModel(selection: GjcModelSelection): void {
 		this.#sessionModel = selection;
@@ -3186,6 +3201,8 @@ export class PersonaSessionManager {
 }
 
 type BoundTurn = PersonaTurnIdentity & {
+	/** Someone asked to end this turn, whatever it ends up reporting. */
+	stopRequested?: true;
 	brokerGeneration: number;
 	tail?: TailHandle;
 	lifecycle: PersonaTurnLifecycle;
@@ -3820,6 +3837,46 @@ class OriginActor {
 		await this.#resolveStaleHolds();
 		if (this.#current) await this.#reconcileBound(this.#current);
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
+	}
+
+	async stopTurn(requestedAt: string): Promise<StopTurnOutcome | "dropped"> {
+		let outcome: StopTurnOutcome = "not_running";
+		// A turn `/new` retired can still be working, and it is just as much what the person means.
+		for (const bound of [this.#current, ...this.#retired.values()]) {
+			if (!bound) continue;
+			bound.stopRequested = true;
+			const result =
+				(await this.#manager.port.stopTurn?.({
+					sessionId: bound.sessionId,
+					repo: this.#manager.repo,
+					opRef: bound.turn.opRef,
+				})) ?? "not_running";
+			this.#manager.log(
+				`turn_stop_requested origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} outcome=${result}`,
+			);
+			if (result === "stopping" || (result === "stopped" && outcome === "not_running")) outcome = result;
+		}
+		return outcome === "not_running" && !this.#current && (await this.#dropWaiting(requestedAt)) ? "dropped" : outcome;
+	}
+
+	/**
+	 * With no turn of its own, a message can still be waiting for a retry, a host
+	 * slot or a breaker pause. It would start after the person was told that
+	 * nothing is running, so it is discarded as `/new` would discard it.
+	 */
+	async #dropWaiting(requestedAt: string): Promise<boolean> {
+		const { database } = this.#manager;
+		const dropped = database.transaction((tx) => {
+			const ids = database.inbox.discardBefore(tx, this.originKey, requestedAt);
+			for (const messageId of ids) clearSubmissionRetryMeta(database, this.originKey, messageId);
+			// Consumed, so the next prompt does not offer the stopped request as unread.
+			database.inbox.contextConsume(tx, ids);
+			return ids;
+		});
+		if (dropped.length === 0) return false;
+		await this.#manager.discardInbound(dropped);
+		this.#manager.log(`turn_stop_dropped_waiting origin=${this.originKey} count=${dropped.length}`);
+		return true;
 	}
 
 	async reset(originRefJson: string, floorAt: string, sweep?: SweepLimiter): Promise<void> {
@@ -9454,6 +9511,8 @@ class OriginActor {
 	 * within the bounded retry window and attempts; after that, report once.
 	 */
 	#submissionRetryable(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
+		// The launch may have failed just before someone stopped the turn.
+		if (bound.stopRequested) return false;
 		const sharedAttempts = freshTurnAttemptTotal(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
 		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
 		// Preserve the shared retry budget for non-submission retries (e.g. an
