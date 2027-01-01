@@ -152,6 +152,7 @@ export {
 	type StatusReport,
 	type StopReason,
 	type SupervisorOpState,
+	type UsageLimit,
 } from "./status";
 export {
 	assertNoRetentionGap,

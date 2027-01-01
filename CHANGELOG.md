@@ -8,6 +8,7 @@
 - **fleet**: Install the macOS app with one line (`scripts/install-app.sh`), and publish the app and the `ghcr.io/yeachan-heo/gajae` image with every release
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
 - **gateway,slack,discord,telegram**: Add `/stop` to end the running turn and keep the session, for the `claude`, `codex`, and `agy` engines. Existing Slack apps need a manifest update for the slash command; `@bot /stop` works without it
+- **gateway**: Add opt-in `claude.resumeAfterLimit` to continue a conversation turn that hit Claude's 5-hour usage limit once it resets, and say when a Claude usage limit resets instead of asking to resend in a moment
 
 ### Fixes
 - **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files

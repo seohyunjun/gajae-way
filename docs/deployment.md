@@ -330,7 +330,7 @@ Codex loads project `.codex/` layers — including `.codex/config.toml`, hooks, 
 
 | Section | Fields |
 |---|---|
-| `claude` | `executable`, `disallowedTools`, `effort` (`low`-`max`), `addDirs`, `settingsFile`, `stateDir` |
+| `claude` | `executable`, `disallowedTools`, `effort` (`low`-`max`), `addDirs`, `settingsFile`, `resumeAfterLimit`, `stateDir` |
 | `codex` | `executable`, `effort` (`low`-`ultra`), `stateDir` |
 
 Every turn runs without permission checks: Claude Code with `--dangerously-skip-permissions` and Codex with `--dangerously-bypass-approvals-and-sandbox`. Anyone who can talk to the agent can therefore have it run commands, change files, and use the network with all rights of the gateway's user, and there is no setting that turns this off. Restrict who may engage it, and run the gateway as a dedicated user or on a host you would trust the agent with. Text from anyone the agent was not asked to answer (declined messages, quotes of them, thread roots, history, reactions, and button presses) is left out of these engines' prompts; the prompt only says how many were withheld, so the agent does not know what they said. Pages, files, and command output the agent reads itself are not filtered and can still carry injected instructions. Claude Code refuses this mode as root outside a recognized sandbox, so do not run the gateway as root with `engine: "claude"`.
@@ -338,6 +338,8 @@ Every turn runs without permission checks: Claude Code with `--dangerously-skip-
 `model` and `/model set` take the CLI's own model id (`opus`, `gpt-6-astra`), that id with the matching provider prefix (`anthropic/`, `openai-codex/`, `openai/`), or a GJC preset whose default selector uses that provider, each with an optional `:low` to `:max` suffix. Other providers and `:off` are refused.
 
 If the gateway stops while a turn is running, the turn may already have acted. A conversation gets a failure notice and nothing is sent again; a monitor event stays held instead of being authored a second time.
+
+With `"resumeAfterLimit": true` in the `claude` section, a conversation turn that hits Claude's 5-hour usage limit continues by itself one to two minutes after the limit resets. The gateway posts when that will be, then asks the same session to finish what was left and not to repeat what is done; the original message is not sent again. The schedule survives a restart, and one that came due while the gateway was down runs at startup. A new message from a person, `/stop`, or `/new` cancels it. At most five resumes follow one message. Weekly limits, messages from other bots, monitors, and work lanes are never resumed this way. It is off by default because it spends usage while nobody is watching; without it, the notice only says when the limit resets.
 
 These engines differ from `gjc`: a message sent during a turn waits for the next turn instead of steering it, a running turn cannot be aborted conditionally, `serviceTier` accepts only `none`, `auto`, and `default`, and compaction is left to the CLI.
 
