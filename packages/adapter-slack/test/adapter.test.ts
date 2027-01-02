@@ -657,6 +657,7 @@ async function fixture(
 		readonly imageFetch?: ImageFetch;
 		readonly fileFetch?: typeof fetch;
 		readonly inboundFilesDir?: string;
+		readonly inboundFiles?: boolean;
 		readonly recoveryCursorPath?: string;
 	} = {},
 ) {
@@ -667,6 +668,7 @@ async function fixture(
 	const recoveryCursorPath =
 		options.recoveryCursorPath ??
 		join(tmpdir(), `slack-recovery-${crypto.randomUUID()}`, "adapters/slack/recovery-cursor.json");
+	const inboundFilesEnabled = options.inboundFiles ?? options.inboundFilesDir !== undefined;
 	const adapter = await startSlackAdapter(
 		{
 			botToken: "xoxb-test",
@@ -676,7 +678,7 @@ async function fixture(
 			configPath: "test",
 			gatewaySocket: `/tmp/slack-missing-${crypto.randomUUID()}.sock`,
 			...(channels ? { channels } : {}),
-			...(options.inboundFilesDir ? { inboundFiles: true } : {}),
+			...(inboundFilesEnabled ? { inboundFiles: true } : { inboundFiles: false }),
 		},
 		{
 			api,
@@ -3416,6 +3418,123 @@ test("Slack removes newly saved files when the authoritative send declines admis
 		await flush();
 		expect(downloads).toBe(2);
 		expect(await readdir(inboundFilesDir)).toEqual(["F0000001"]);
+	} finally {
+		f.socket.stop();
+		await rm(inboundFilesDir, { recursive: true, force: true });
+	}
+});
+
+test("Slack enforces inbound file retention even when inboundFiles is disabled", async () => {
+	const { mkdir, readdir, rm, utimes, writeFile } = await import("node:fs/promises");
+	const { INBOUND_FILE_RETENTION_MS } = await import("../src/inbound-files");
+	const inboundFilesDir = join(tmpdir(), `slack-files-off-${crypto.randomUUID()}`);
+	const expired = join(inboundFilesDir, "F0000OLD");
+	const fresh = join(inboundFilesDir, "F0000NEW");
+	await mkdir(expired, { recursive: true });
+	await writeFile(join(expired, "old.txt"), "old");
+	const old = new Date(Date.now() - INBOUND_FILE_RETENTION_MS - 60_000);
+	await utimes(expired, old, old);
+	await mkdir(fresh, { recursive: true });
+	await writeFile(join(fresh, "new.txt"), "new");
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			inboundFilesDir,
+			inboundFiles: false,
+			fileFetch: (async () => {
+				downloads++;
+				return new Response("hello");
+			}) as unknown as typeof fetch,
+		},
+	);
+	try {
+		for (let attempt = 0; attempt < 200; attempt++) {
+			if ((await readdir(inboundFilesDir)).length === 1) break;
+			await Bun.sleep(5);
+		}
+		expect(await readdir(inboundFilesDir)).toEqual(["F0000NEW"]);
+		// Retention runs without turning intake back on.
+		await f.event({
+			...inbound({
+				ts: "1700000100.000001",
+				text: "still no intake",
+				files: [
+					{
+						id: "F0000NEW",
+						name: "new.txt",
+						mimetype: "text/plain",
+						size: 3,
+						url_private: "https://files.slack.com/new.txt",
+					},
+				],
+			}),
+		});
+		expect(downloads).toBe(0);
+		expect(chatSends(f.client).at(-1)?.text).not.toContain("file saved");
+	} finally {
+		f.socket.stop();
+		await rm(inboundFilesDir, { recursive: true, force: true });
+	}
+});
+
+test("a declined Slack send keeps a shared file referenced by an accepted message in another conversation", async () => {
+	const { readdir, rm } = await import("node:fs/promises");
+	const inboundFilesDir = join(tmpdir(), `slack-files-shared-${crypto.randomUUID()}`);
+	let downloads = 0;
+	let resolveFirst!: () => void;
+	const firstSend = new Promise<void>((resolve) => {
+		resolveFirst = resolve;
+	});
+	const f = await fixture(
+		{ C1: { engagement: "open" }, C2: { engagement: "open" } },
+		{
+			autoRecover: false,
+			inboundFilesDir,
+			fileFetch: (async () => {
+				downloads++;
+				return new Response("hello");
+			}) as unknown as typeof fetch,
+		},
+	);
+	f.client.request = (async <T>(verb: string, params?: unknown): Promise<T> => {
+		f.client.requests.push({ verb, params });
+		if (verb === "chat.send" && ((params as { text?: string }).text ?? "").startsWith("first")) {
+			await firstSend;
+			return { engaged: false, turnId: null } as T;
+		}
+		return { engaged: true, turnId: "turn" } as T;
+	}) as typeof f.client.request;
+	const shared = {
+		id: "F0000501",
+		name: "shared.txt",
+		mimetype: "text/plain",
+		size: 5,
+		url_private: "https://files.slack.com/shared.txt",
+	};
+	try {
+		const first = f.event({ ...inbound({ channel: "C1", ts: "1700000200.000001", text: "first", files: [shared] }) });
+		for (let attempt = 0; attempt < 400; attempt++) {
+			if (f.client.requests.some((request) => (request.params as { text?: string })?.text?.startsWith("first"))) break;
+			await Bun.sleep(5);
+		}
+		expect(await readdir(join(inboundFilesDir, "F0000501"))).toEqual(["shared.txt"]);
+
+		// Another conversation reuses the same file while the first send is in flight.
+		await f.handleEvent({
+			...inbound({ channel: "C2", ts: "1700000201.000002", text: "second", files: [shared] }),
+		});
+		for (let attempt = 0; attempt < 400; attempt++) {
+			if (f.client.requests.some((request) => (request.params as { text?: string })?.text?.startsWith("second"))) break;
+			await Bun.sleep(5);
+		}
+		await flush();
+		expect(downloads).toBe(1);
+		// The first authoritative send is then declined. The accepted second message owns the file.
+		resolveFirst();
+		await first;
+		expect(await readdir(inboundFilesDir)).toEqual(["F0000501"]);
 	} finally {
 		f.socket.stop();
 		await rm(inboundFilesDir, { recursive: true, force: true });

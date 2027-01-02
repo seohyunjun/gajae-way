@@ -56,6 +56,20 @@ export class SlackInboundFiles {
 	readonly #maxStoreBytes: number;
 	/** Bytes that downloads in progress may still add to the store. */
 	#reserved = 0;
+	/**
+	 * Message owners still waiting for the authoritative send outcome. A file
+	 * referenced by another accepted or in-flight message must survive a declined
+	 * send's cleanup, because storage lifetime belongs to the message, not to the
+	 * ingestion call that wrote it.
+	 */
+	readonly #holders = new Map<string, Set<string>>();
+	readonly #ownerFiles = new Map<string, Set<string>>();
+	/** Ids written in this process that a decline may remove while no owner remains. */
+	readonly #discardable = new Set<string>();
+	/** Ids an accepted message still references; a decline must never remove them. */
+	readonly #accepted = new Set<string>();
+	/** Ids a saveDetailed call claimed but has not finished resolving yet. */
+	readonly #saving = new Map<string, number>();
 
 	constructor(private readonly options: SlackInboundFilesOptions) {
 		this.#budget = options.budget ?? new ImagePreparationBudget();
@@ -86,43 +100,103 @@ export class SlackInboundFiles {
 	 */
 	async saveDetailed(
 		files: readonly SlackFileLike[] | null | undefined,
-		options: { readonly retryBudget?: boolean } = {},
+		options: { readonly retryBudget?: boolean; readonly owner?: string } = {},
 	): Promise<{ readonly lines: string[]; readonly savedIds: readonly string[] }> {
 		const selected = selectFiles(files);
-		const lines = new Map<SlackFileLike, string>();
-		const savedIds = new Set<string>();
-		const missing: SlackFileLike[] = [];
-		for (const file of selected) {
-			const existing = await this.#existing(file);
-			if (existing) lines.set(file, savedLine(file, existing));
-			else missing.push(file);
-		}
-		if (missing.length > 0) {
-			await this.sweep();
-			try {
-				await this.#budget.run(async () => {
-					const signal = AbortSignal.timeout(this.options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS);
-					// One at a time: ten parallel 50 MB downloads are not worth the seconds saved.
-					for (const file of missing) {
-						const outcome = await this.#saveOne(file, signal);
-						lines.set(file, outcome.line);
-						if (outcome.saved && typeof file.id === "string") savedIds.add(file.id);
-					}
-				});
-			} catch (error) {
-				if (!(error instanceof ImagePreparationBudgetError) || options.retryBudget) throw error;
-				this.options.log?.("Slack inbound files not saved: download budget exhausted");
-				for (const file of missing) lines.set(file, refusedLine(file, "too many downloads, send it again in a minute"));
+		const owned = options.owner !== undefined;
+		if (owned) this.#claimOwner(options.owner as string, selected);
+		const saving = selected.map((file) => file.id as string);
+		for (const id of saving) this.#saving.set(id, (this.#saving.get(id) ?? 0) + 1);
+		try {
+			const lines = new Map<SlackFileLike, string>();
+			const savedIds = new Set<string>();
+			const missing: SlackFileLike[] = [];
+			for (const file of selected) {
+				const existing = await this.#existing(file);
+				if (existing) lines.set(file, savedLine(file, existing));
+				else missing.push(file);
+			}
+			if (missing.length > 0) {
+				await this.sweep();
+				try {
+					await this.#budget.run(async () => {
+						const signal = AbortSignal.timeout(this.options.timeoutMs ?? DOWNLOAD_TIMEOUT_MS);
+						// One at a time: ten parallel 50 MB downloads are not worth the seconds saved.
+						for (const file of missing) {
+							const outcome = await this.#saveOne(file, signal);
+							lines.set(file, outcome.line);
+							if (outcome.saved && typeof file.id === "string") {
+								savedIds.add(file.id);
+								if (owned) this.#discardable.add(file.id);
+							}
+						}
+					});
+				} catch (error) {
+					if (!(error instanceof ImagePreparationBudgetError) || options.retryBudget) throw error;
+					this.options.log?.("Slack inbound files not saved: download budget exhausted");
+					for (const file of missing)
+						lines.set(file, refusedLine(file, "too many downloads, send it again in a minute"));
+				}
+			}
+			return { lines: selected.map((file) => lines.get(file) as string), savedIds: [...savedIds] };
+		} finally {
+			for (const id of saving) {
+				const count = (this.#saving.get(id) ?? 1) - 1;
+				if (count > 0) this.#saving.set(id, count);
+				else this.#saving.delete(id);
 			}
 		}
-		return { lines: selected.map((file) => lines.get(file) as string), savedIds: [...savedIds] };
 	}
 
-	/** Removes files this send newly wrote after the gateway declined admission. */
-	async discardSaved(fileIds: readonly string[]): Promise<void> {
-		for (const id of new Set(fileIds)) {
-			if (!FILE_ID.test(id)) continue;
+	#claimOwner(owner: string, selected: readonly SlackFileLike[]): void {
+		this.#releaseOwner(owner);
+		if (selected.length === 0) return;
+		const owned = new Set<string>();
+		for (const file of selected) {
+			const id = file.id as string;
+			owned.add(id);
+			let holders = this.#holders.get(id);
+			if (!holders) {
+				holders = new Set();
+				this.#holders.set(id, holders);
+			}
+			holders.add(owner);
+		}
+		this.#ownerFiles.set(owner, owned);
+	}
+
+	#releaseOwner(owner: string): readonly string[] {
+		const ids = this.#ownerFiles.get(owner);
+		if (!ids) return [];
+		this.#ownerFiles.delete(owner);
+		for (const id of ids) {
+			const holders = this.#holders.get(id);
+			if (!holders) continue;
+			holders.delete(owner);
+			if (holders.size === 0) this.#holders.delete(id);
+		}
+		return [...ids];
+	}
+
+	/** An accepted message owns its files past any other declined send's cleanup. */
+	acceptSaved(owner: string): void {
+		for (const id of this.#releaseOwner(owner)) {
+			this.#accepted.add(id);
+			this.#discardable.delete(id);
+		}
+	}
+
+	/**
+	 * Removes files no accepted or still-pending message references after this
+	 * send is declined. A file an accepted message also used is kept.
+	 */
+	async discardSaved(owner: string): Promise<void> {
+		for (const id of this.#releaseOwner(owner)) {
+			if (!this.#discardable.has(id) || this.#accepted.has(id)) continue;
+			if ((this.#holders.get(id)?.size ?? 0) > 0) continue;
 			await rm(join(this.options.directory, id), { recursive: true, force: true }).catch(() => {});
+			this.#discardable.delete(id);
+			this.#holders.delete(id);
 		}
 	}
 
@@ -137,8 +211,22 @@ export class SlackInboundFiles {
 			for (const entry of await this.#entries())
 				if (now - entry.at >= INBOUND_FILE_RETENTION_MS)
 					await rm(join(this.options.directory, entry.id), { recursive: true, force: true });
+			for (const id of [...this.#accepted, ...this.#discardable, ...this.#holders.keys()]) {
+				if (this.#saving.has(id)) continue;
+				if (!(await lstat(join(this.options.directory, id)).catch(() => undefined))) this.#forget(id);
+			}
 		} catch {
 			this.options.log?.("Slack inbound file sweep failed; it runs again with the next file");
+		}
+	}
+
+	#forget(id: string): void {
+		this.#accepted.delete(id);
+		this.#discardable.delete(id);
+		this.#holders.delete(id);
+		for (const [owner, ids] of this.#ownerFiles) {
+			if (!ids.delete(id)) continue;
+			if (ids.size === 0) this.#ownerFiles.delete(owner);
 		}
 	}
 

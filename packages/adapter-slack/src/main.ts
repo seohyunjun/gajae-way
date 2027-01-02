@@ -1330,38 +1330,39 @@ export async function startSlackAdapter(
 		(files ?? []).some(isSlackNativeImage)
 			? imageBudget.run(() => prepareSlackImages(files, config.botToken, ports.imageFetch))
 			: prepareSlackImages(files, config.botToken, ports.imageFetch);
-	const inboundFiles =
-		config.inboundFiles === true
-			? new SlackInboundFiles({
-					directory: ports.inboundFilesDir ?? slackInboundFilesDir(adapterHome()),
-					botToken: config.botToken,
-					...(ports.fileFetch ? { fetch: ports.fileFetch } : {}),
-					log: (line) => log.error(line),
-				})
-			: undefined;
-	if (inboundFiles) {
-		void inboundFiles.sweep();
-		// Retention must also hold for an adapter that receives no further files.
-		setInterval(() => void inboundFiles.sweep(), INBOUND_FILE_SWEEP_INTERVAL_MS).unref();
-	}
-	type SavedInboundFiles = { readonly lines: readonly string[]; readonly newlySavedIds: readonly string[] };
-	const noSavedFiles: SavedInboundFiles = { lines: [], newlySavedIds: [] };
+	// Retention belongs to saved files, not to the intake switch: an operator can
+	// turn intake off after files were saved, and their seven-day expiry must
+	// still run without enabling new downloads.
+	const inboundFilesStore = new SlackInboundFiles({
+		directory: ports.inboundFilesDir ?? slackInboundFilesDir(adapterHome()),
+		botToken: config.botToken,
+		...(ports.fileFetch ? { fetch: ports.fileFetch } : {}),
+		log: (line) => log.error(line),
+	});
+	const inboundFiles = config.inboundFiles === true ? inboundFilesStore : undefined;
+	void inboundFilesStore.sweep();
+	// Retention must also hold for an adapter that receives no further files.
+	setInterval(() => void inboundFilesStore.sweep(), INBOUND_FILE_SWEEP_INTERVAL_MS).unref();
+	type SavedInboundFiles = { readonly lines: readonly string[] };
+	const noSavedFiles: SavedInboundFiles = { lines: [] };
 	/** Lines naming the saved files, or none when the gateway would not answer this message anyway. */
 	const saveInboundFiles = async (
 		message: SlackInboundMessage,
+		messageId: string,
 		origin: OriginRef,
 		engagement: EngagementContext,
 		retryBudget: boolean,
 	): Promise<SavedInboundFiles> => {
 		if (!inboundFiles || !SlackInboundFiles.wants(message.files)) return noSavedFiles;
 		if (!(await gateway.wouldEngage(origin, engagement))) return noSavedFiles;
-		const saved = await inboundFiles.saveDetailed(message.files, { retryBudget });
-		return { lines: saved.lines, newlySavedIds: saved.savedIds };
+		const saved = await inboundFiles.saveDetailed(message.files, { retryBudget, owner: messageId });
+		return { lines: saved.lines };
 	};
-	/** A declined authoritative send must not leave files this message newly wrote. */
-	const discardDeclinedSaved = async (result: RecoveredSend, saved: SavedInboundFiles): Promise<void> => {
-		if (result.verdict !== "acked" || result.result?.engaged === true || saved.newlySavedIds.length === 0) return;
-		await inboundFiles?.discardSaved(saved.newlySavedIds);
+	/** Settles file ownership after the authoritative send outcome. */
+	const settleSavedFiles = async (messageId: string, result: RecoveredSend): Promise<void> => {
+		if (result.verdict !== "acked") return;
+		if (result.result?.engaged === true) inboundFiles?.acceptSaved(messageId);
+		else await inboundFiles?.discardSaved(messageId);
 	};
 	const prepareVoiceInbound = async (
 		message: SlackInboundMessage,
@@ -1673,7 +1674,7 @@ export async function startSlackAdapter(
 					sent = await gateway.requestPrepared(
 						messageId,
 						async () => {
-							const saved = await saveInboundFiles(message, origin, engagement, false);
+							const saved = await saveInboundFiles(message, messageId, origin, engagement, false);
 							prepared = await prepareImages(message.files);
 							const spoken = await prepareVoiceInbound(message, rendered, command, origin, engagement);
 							voice = spoken.voice;
@@ -1686,7 +1687,7 @@ export async function startSlackAdapter(
 								prepared.images,
 								voice,
 							);
-							await discardDeclinedSaved(result, saved);
+							await settleSavedFiles(messageId, result);
 							return result;
 						},
 						true,
@@ -1844,7 +1845,7 @@ export async function startSlackAdapter(
 			// watched get answered hours ago (live, 2026-09-17).
 			try {
 				sent = await gateway.requestPrepared(messageId, async () => {
-					const saved = stale ? noSavedFiles : await saveInboundFiles(message, origin, engagement, true);
+					const saved = stale ? noSavedFiles : await saveInboundFiles(message, messageId, origin, engagement, true);
 					prepared = await prepareImages(message.files);
 					let outbound = text;
 					if (mayStillArriveLive) {
@@ -1861,7 +1862,7 @@ export async function startSlackAdapter(
 						prepared.images,
 						voice,
 					);
-					await discardDeclinedSaved(result, saved);
+					await settleSavedFiles(messageId, result);
 					return result;
 				});
 			} catch (error) {

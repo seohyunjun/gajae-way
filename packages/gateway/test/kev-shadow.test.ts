@@ -245,6 +245,20 @@ test("earlier turns are rendered oldest-first under the context header and count
 	expect(lines[0]).toContain("verdict=would-engage");
 });
 
+test("saved host paths are redacted from the current message and earlier turns", () => {
+	const saved = (id: string) => `[file saved · id ${id} · /srv/gajaeway/adapters/slack/inbound-files/${id}/report.pdf]`;
+	const state = renderShadowState({
+		originKey: "slack/dm/owner",
+		text: `check this\n${saved("F0000CUR1")}`,
+		earlier: [{ author: "owner", body: `earlier\n${saved("F0000OLD1")}` }],
+	});
+	expect(state).toContain("check this");
+	expect(state).toContain("earlier");
+	expect(state).toContain("[file saved · id F0000CUR1 · past attachment;");
+	expect(state).toContain("[file saved · id F0000OLD1 · past attachment;");
+	expect(state).not.toContain("/srv/gajaeway/adapters");
+});
+
 test("a cron self-prompt is its own class, not addressed traffic", () => {
 	// The follow-up posts mention this bot, so `addressed` alone would file them
 	// with the owner's questions and a promoted gate would skip every sweep.

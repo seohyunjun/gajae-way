@@ -29,7 +29,12 @@ export interface ProcessRow {
 export interface DescendantControl {
 	/** Every running process, or undefined when the list cannot be read completely. */
 	list(mark: string): Promise<readonly ProcessRow[] | undefined>;
-	/** Signals the process only while it is still the one that started at `started`. */
+	/**
+	 * Signals the process only while it is still the one that started at
+	 * `started`. A platform without a kernel-held ownership handle fails closed
+	 * here instead of signalling by reusable PID; the caller's list check then
+	 * keeps reporting Stopped only once no descendant remains.
+	 */
 	signal(pid: number, started: string, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
 }
 
@@ -185,21 +190,20 @@ export const systemDescendantControl: DescendantControl = {
 		}
 	},
 	async signal(pid, started, signal) {
-		// Pinned before the check, so the signal cannot reach a process that reuses the PID.
-		// macOS has no such handle; there the check is the last step before the signal.
+		// The kernel pidfd pins the process identity before the signal, so a reused
+		// PID cannot be targeted. Without that handle (macOS and other platforms)
+		// fail closed: never signal a descendant by numeric PID after a separate
+		// check. Surviving descendants stay listed and /stop reports stopping.
 		const handle = openProcessOwnershipHandle(pid);
+		if (!handle) return;
 		try {
-			const current =
-				process.platform === "linux"
-					? (await linuxStat(pid))?.started
-					: (await ps(["-o", "lstart=", "-p", String(pid)]))?.trim();
+			const current = (await linuxStat(pid))?.started;
 			if (current !== started) return;
-			if (handle) handle.signal(signal);
-			else process.kill(pid, signal);
+			handle.signal(signal);
 		} catch {
 			// It has ended, or it stays in the list and the caller reports it.
 		} finally {
-			handle?.close();
+			handle.close();
 		}
 	},
 };

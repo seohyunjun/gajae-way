@@ -79,25 +79,43 @@ async function gateway(replies: Replies) {
 	};
 	const database = await Store.open(config.dbPath);
 	const turns: Array<{ originKey: string; text: string }> = [];
+	const binds: Array<{ originKey: string; epoch: number }> = [];
 	const sessions = new Map<string, string>();
-	const sessionPort = sessionPortFromResponder({
-		bind: async (originKey, epoch) => {
-			const sessionId = `session-${originKey.replaceAll("/", "_")}-${epoch}`;
-			sessions.set(sessionId, originKey);
-			return sessionId;
-		},
-		respond: async (sessionId, text) => {
-			const originKey = sessions.get(sessionId) as string;
-			turns.push({ originKey, text });
-			return replies[originKey]?.(text) ?? "[SILENT]";
-		},
-	});
-	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	const portFor = (db: Store) => {
+		const port = sessionPortFromResponder({
+			bind: async (originKey, epoch) => {
+				binds.push({ originKey, epoch });
+				const sessionId = `session-${originKey.replaceAll("/", "_")}-${epoch}`;
+				sessions.set(sessionId, originKey);
+				return sessionId;
+			},
+			respond: async (sessionId, text) => {
+				const originKey = sessions.get(sessionId) as string;
+				turns.push({ originKey, text });
+				return replies[originKey]?.(text) ?? "[SILENT]";
+			},
+		});
+		attachTestBrokerOwnership(db, port, join(directory, "agent"));
+		return port;
+	};
+	let sessionPort = portFor(database);
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
-	const client = await connect(config.socketPath);
-	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
-	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
-	return { client, database, turns, config };
+	const hello = async (socketPath: string): Promise<Client> => {
+		const client = await connect(socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
+		return client;
+	};
+	const client = await hello(config.socketPath);
+	const restart = async (): Promise<Client> => {
+		await server?.stop();
+		server = undefined;
+		const reopened = await Store.open(config.dbPath);
+		sessionPort = portFor(reopened);
+		server = await startUnixServer({ config, database: reopened, sessionPort, onStop: () => reopened.close() });
+		return await hello(config.socketPath);
+	};
+	return { client, database, turns, binds, config, restart };
 }
 
 function say(client: Client, origin: typeof A | typeof B | typeof C, messageId: string, text: string): void {
@@ -193,6 +211,29 @@ test("a saved file's path reaches only the turn that answers its message", async
 	const captured = await Promise.all(daily.map((name) => readFile(join(config.home, "memory", "daily", name), "utf8")));
 	expect(captured.join("\n")).toContain("new report");
 	expect(captured.join("\n")).not.toContain("/srv/inbound-files");
+});
+
+test("a saved file path leaves the native session before the next turn, including after a gateway restart", async () => {
+	const saved = (id: string) => `[file saved · id ${id} · /srv/inbound-files/${id}/report.pdf]`;
+	const first = await gateway({
+		[KEY_A]: () => "Read it.",
+	});
+	const path = "/srv/inbound-files/F0000CUR1/report.pdf";
+	say(first.client, A, "m1", `first request\n${saved("F0000CUR1")}`);
+	await settle();
+	expect(first.turns.find((turn) => turn.originKey === KEY_A)?.text).toContain(path);
+	expect(first.binds.filter((bind) => bind.originKey === KEY_A).map((bind) => bind.epoch)).toEqual([0]);
+
+	// The gateway restarts before the next same-origin turn; the rotation marker is durable.
+	const client = await first.restart();
+	say(client, A, "m2", "follow up");
+	await settle();
+	const turns = first.turns.filter((turn) => turn.originKey === KEY_A);
+	expect(turns).toHaveLength(2);
+	expect(turns[1]?.text).not.toContain("/srv/inbound-files");
+	expect(turns[1]?.text).toContain("first request");
+	expect(turns[1]?.text).toContain("[file saved · id F0000CUR1 · past attachment;");
+	expect(first.binds.filter((bind) => bind.originKey === KEY_A).map((bind) => bind.epoch)).toEqual([0, 1]);
 });
 
 test("a handoff whose note leads with [SILENT] is not dispatched", async () => {

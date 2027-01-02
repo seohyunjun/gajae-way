@@ -31,6 +31,7 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
+import { hasSavedAttachmentPath } from "../server/attachment-scope";
 import { conversationLanguageInstruction } from "../server/conversation-language";
 import {
 	EN_CATALOG,
@@ -3327,6 +3328,17 @@ type BoundTurn = PersonaTurnIdentity & {
 	bootstrapBaseline?: { readonly key: string; readonly value: string };
 };
 
+const SAVED_PATH_TAINT_PREFIX = "saved-path-native:";
+
+/** The native conversation a saved-file turn answered in, until a later turn rotates it away. */
+function savedPathTaintKey(originKey: string): string {
+	return `${SAVED_PATH_TAINT_PREFIX}${originKey}`;
+}
+
+function savedPathTaintValue(epoch: number, sessionId: string): string {
+	return `${epoch}:${sessionId}`;
+}
+
 class OriginActor {
 	readonly #manager: PersonaSessionManager;
 	readonly originKey: string;
@@ -5703,6 +5715,7 @@ class OriginActor {
 			if (!refreshed) return;
 			trigger = refreshed;
 		}
+		if (this.#rotateSavedPathSession()) epoch = this.#epoch();
 		const scheduledLimitResume = trigger.source === "lane_report" && limitResumeAttempt(trigger.message_id) > 0;
 		let cancelledResumeIds: readonly string[] = [];
 		const breakerUntil = this.#turnFailureBreakerUntilMs;
@@ -6130,6 +6143,14 @@ class OriginActor {
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
 					const contextMessageIds = [...(lifecycle.contextMessageIds ?? [])];
+					const savedPathPrompt = hasSavedAttachmentPath(lifecycle.text);
+					const markPathTaint = (): void => {
+						if (savedPathPrompt)
+							this.#manager.database.core.metaSet(
+								savedPathTaintKey(this.originKey),
+								savedPathTaintValue(epoch, binding.sessionId),
+							);
+					};
 					if (scheduledLimitResume) {
 						const outcome = this.#manager.database.transaction((tx) => {
 							// Human input committed before this boundary cancels the unsubmitted resume.
@@ -6141,9 +6162,10 @@ class OriginActor {
 								this.#manager.database.core.metaDelete(limitResumeKey(this.originKey));
 								return { kind: "human" as const, ids };
 							}
-							return this.#manager.database.markSendAttempted(tx, opRef, contextMessageIds)
-								? { kind: "sent" as const }
-								: { kind: "unbound" as const };
+							if (!this.#manager.database.markSendAttempted(tx, opRef, contextMessageIds))
+								return { kind: "unbound" as const };
+							markPathTaint();
+							return { kind: "sent" as const };
 						});
 						if (outcome.kind === "unbound") throw new SendTurnNoLongerBoundError();
 						if (outcome.kind === "human") {
@@ -6153,9 +6175,11 @@ class OriginActor {
 						return;
 					}
 					if (
-						!this.#manager.database.transaction((tx) =>
-							this.#manager.database.markSendAttempted(tx, opRef, contextMessageIds),
-						)
+						!this.#manager.database.transaction((tx) => {
+							const marked = this.#manager.database.markSendAttempted(tx, opRef, contextMessageIds);
+							if (marked) markPathTaint();
+							return marked;
+						})
 					)
 						throw new SendTurnNoLongerBoundError();
 				},
@@ -6281,15 +6305,25 @@ class OriginActor {
 	async #finalizeSteerAcceptance(
 		row: InboundMessageRow,
 		epoch: number,
+		sessionId: string,
 		opRef: string,
 		bound: BoundTurn | undefined,
 	): Promise<boolean> {
 		const contextMessageId = bound
 			? bound.lifecycle.steerContextMessageId?.(row)
 			: this.#manager.heldSteerContextMessageId(row);
-		const accepted = this.#manager.database.transaction((tx) =>
-			this.#manager.database.inbox.steerAccepted(tx, { messageId: row.message_id, epoch, opRef, contextMessageId }),
-		);
+		const savedPathSteer = hasSavedAttachmentPath(row.body);
+		const accepted = this.#manager.database.transaction((tx) => {
+			const done = this.#manager.database.inbox.steerAccepted(tx, {
+				messageId: row.message_id,
+				epoch,
+				opRef,
+				contextMessageId,
+			});
+			if (done && savedPathSteer)
+				this.#manager.database.core.metaSet(savedPathTaintKey(this.originKey), savedPathTaintValue(epoch, sessionId));
+			return done;
+		});
 		if (!accepted) return false;
 		if (bound) await bound.lifecycle.onSteerAccepted?.({ ...bound, row });
 		else await this.#manager.emitHeldSteerAccepted({ originKey: this.originKey, row, opRef });
@@ -6351,7 +6385,7 @@ class OriginActor {
 					clientRef,
 					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, opRef) } : {}),
 				});
-				await this.#finalizeSteerAcceptance(held, epoch, opRef, undefined);
+				await this.#finalizeSteerAcceptance(held, epoch, sessionId, opRef, undefined);
 			} catch (error) {
 				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error))
@@ -6906,7 +6940,7 @@ class OriginActor {
 				await this.#recoverFromSteerFailure(current);
 				return false;
 			}
-			await this.#finalizeSteerAcceptance(row, current.epoch, current.turn.opRef, current);
+			await this.#finalizeSteerAcceptance(row, current.epoch, current.sessionId, current.turn.opRef, current);
 		}
 		return true;
 	}
@@ -9290,7 +9324,7 @@ class OriginActor {
 					clientRef,
 					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, bound.turn.opRef) } : {}),
 				});
-				await this.#finalizeSteerAcceptance(held, bound.epoch, bound.turn.opRef, bound);
+				await this.#finalizeSteerAcceptance(held, bound.epoch, bound.sessionId, bound.turn.opRef, bound);
 			} catch (error) {
 				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error)) {
@@ -10403,6 +10437,37 @@ class OriginActor {
 
 	#epoch(): number {
 		return this.#manager.database.bindings.getSessionRecord(this.originKey)?.epoch ?? 0;
+	}
+
+	/**
+	 * A saved Slack path is valid input to the turn that answers its message, but
+	 * it must not remain in a native conversation a later turn resumes. Rotate
+	 * the epoch before the next turn binds; its fresh session reads the gateway's
+	 * reconstructed, redacted history instead of the old native transcript.
+	 */
+	#rotateSavedPathSession(): boolean {
+		const { database } = this.#manager;
+		const key = savedPathTaintKey(this.originKey);
+		const recorded = database.core.metaGet(key);
+		if (recorded === undefined) return false;
+		const session = database.bindings.getSessionRecord(this.originKey);
+		if (!session || !session.sessionId) {
+			database.core.metaDelete(key);
+			return false;
+		}
+		if (recorded !== savedPathTaintValue(session.epoch, session.sessionId)) {
+			database.core.metaDelete(key);
+			return false;
+		}
+		if (database.inbox.nonterminalTurns(this.originKey, session.epoch).length > 0) return false;
+		const nextEpoch = database.transaction((tx) => {
+			database.core.metaDelete(key);
+			return database.bindings.rotateEpoch(tx, this.originKey);
+		});
+		this.#manager.log(
+			`saved_path_native_history_rotated origin=${this.originKey} epoch=${session.epoch} nextEpoch=${nextEpoch} session=${session.sessionId}`,
+		);
+		return true;
 	}
 
 	/** Reads only bounded saved-transcript evidence for a current failed turn. */

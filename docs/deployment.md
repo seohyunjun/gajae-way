@@ -593,7 +593,7 @@ Slack image downloads manually follow only a bounded redirect from `files.slack.
 
 ### Other files in Slack
 
-Set `"inboundFiles": true` in `adapter-slack.json` to let the persona open attachments that are not native images, such as PDFs, spreadsheets, archives, logs, and GIF/WebP images. The adapter saves each one under `$GAJAEWAY_HOME/adapters/slack/inbound-files/<file id>/` and adds its absolute path to the message. It is off by default because it writes files chosen by chat participants to the host. The bot needs the `files:read` scope.
+Set `"inboundFiles": true` in `adapter-slack.json` to let the persona open attachments that are not native images, such as PDFs, spreadsheets, archives, logs, and GIF/WebP images. The adapter saves each one under `$GAJAEWAY_HOME/adapters/slack/inbound-files/<file id>/` and adds its absolute path to the message. It is off by default because it writes files chosen by chat participants to the host. The bot needs the `files:read` scope. Saved files expire after seven days even when `"inboundFiles"` is later turned off. The answering turn receives the saved path; the gateway rotates that origin's native session before the next turn (including after a restart), continuing from its reconstructed, redacted history without the path. The KEV judge payload redacts saved paths from the current message and earlier turns.
 
 - Nothing is downloaded until the gateway confirms that it would answer the message.
 - Up to ten files per message and 50 MB per file are accepted, with 60 seconds for the whole message. At most two messages download at once and eight start in a rolling 60-second window, counted separately from images.
@@ -647,7 +647,7 @@ Create the Slack app from a manifest with:
 - Event subscriptions (bot events): `message.channels message.groups message.im message.mpim reaction_added reaction_removed`.
 - Slash commands `/new`, `/reset`, `/stop`, `/restart`, `/model`, and `/monitor` (any request URL; Socket Mode delivers them over the socket). Register `/model` and `/monitor` even if you never plan to type them: Slack delivers a slash command to whichever workspace app registered its name, so if this app does not register `/model` or `/monitor`, typing it anywhere — including this bot's own DM — reaches whichever other app claimed it instead.
 
-`/stop` ends the turn running in this conversation, with every program its CLI process started (also a server left running by an earlier turn of the same process), and keeps its session, so the next message continues from there; messages already waiting behind the turn are then answered. If nothing has started yet, for example while a failed launch waits for its retry, the waiting messages are dropped instead. Anyone who may use `/new` may use it. It works with the `claude`, `codex`, and `agy` engines; with `gjc` the gateway says that it cannot stop the turn. It stops the persona's own turn, not work lanes or monitors. Slack does not accept slash commands inside a thread, so write `@bot /stop` there; that form also works before an existing app's manifest registers the command.
+`/stop` ends the turn running in this conversation, with every program its CLI process started (also a server left running by an earlier turn of the same process), and keeps its session, so the next message continues from there; messages already waiting behind the turn are then answered. If nothing has started yet, for example while a failed launch waits for its retry, the waiting messages are dropped instead. Anyone who may use `/new` may use it. It works with the `claude`, `codex`, and `agy` engines; with `gjc` the gateway says that it cannot stop the turn. It stops the persona's own turn, not work lanes or monitors. Descendants are signalled through a kernel-pinned process handle (Linux); on a platform without one (macOS) the gateway fails closed and reports that stopping is still in progress instead of signalling a possibly reused PID, so `/stop` may not terminate a turn whose descendants keep running. Slack does not accept slash commands inside a thread, so write `@bot /stop` there; that form also works before an existing app's manifest registers the command.
 
 Add the bot to every channel it should read; Slack delivers no history or events for channels the bot is not a member of.
 
@@ -769,7 +769,7 @@ An update-triggered restart stops the broker, runs journaled `broker-agent provi
 
 A persona told in its prompt to answer `[SILENT]` when it will not speak sometimes posts its reasoning instead ("not my lane, only recording this"). The speech gate makes that decision in code. It uses the same gate model as the kev value shadow and is off by default:
 
-- `KEV_SHADOW_URL` (and `KEV_SHADOW_TOKEN` if the model needs one): the gate model. Without it, the gate and the shadow are both no-ops.
+- `KEV_SHADOW_URL` (and `KEV_SHADOW_TOKEN` if the model needs one): the gate model. Without it, the gate and the shadow are both no-ops. Message text sent to the gate model redacts host-local attachment handles, including saved Slack file paths, from the current message and earlier turns.
 - `KEV_GATE_MODE=enforce`: turn the gate on for this gateway. Any other value, or no value, only measures (`kev-shadow` log lines).
 - `KEV_GATE_ABSTAIN_UNDER` (default `0.35`): the cut for dropping a reply part as abstention narration.
 

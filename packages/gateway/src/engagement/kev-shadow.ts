@@ -17,6 +17,8 @@
  *   score=.. verdict=.. addressed=.. ctx=.. ms=..
  */
 
+import { redactHistoricalAttachments } from "../server/attachment-scope";
+
 const URL_ENV = "KEV_SHADOW_URL";
 const TOKEN_ENV = "KEV_SHADOW_TOKEN";
 const TIMEOUT_MS = Number(process.env.KEV_SHADOW_TIMEOUT_MS ?? 5000);
@@ -114,10 +116,14 @@ function age(at: string | undefined, now: number): string {
  * a channel from "야" typed into the assistant's DM.
  */
 export function renderShadowState(input: KevShadowInput, maxChars = 6000, now = Date.now()): string {
-	const newMessage = `${input.authorLabel ?? "user"}: ${input.text.replace(/\s+/g, " ").slice(0, 1000)}`;
+	// The judge boundary does not need host-local attachment paths, in this
+	// message or its earlier turns; the model prompt still receives the current
+	// one through the gateway's ordinary turn text.
+	const redact = (text: string) => redactHistoricalAttachments(text);
+	const newMessage = `${input.authorLabel ?? "user"}: ${redact(input.text).replace(/\s+/g, " ").slice(0, 1000)}`;
 	const turns = (input.earlier ?? [])
 		.filter((turn) => turn.body.trim().length > 0)
-		.map((turn) => `${age(turn.at, now)}${turn.author}: ${turn.body.replace(/\s+/g, " ").slice(0, 500)}`);
+		.map((turn) => `${age(turn.at, now)}${turn.author}: ${redact(turn.body).replace(/\s+/g, " ").slice(0, 500)}`);
 	const facts = [
 		`PLACE: ${input.place ?? "unknown conversation"}`,
 		`ADDRESSED: ${

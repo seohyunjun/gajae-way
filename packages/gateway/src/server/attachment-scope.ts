@@ -198,6 +198,26 @@ function findContinuationClosing(text: string, afterLineEnd: number): Continuati
 	return undefined;
 }
 
+/**
+ * True when a body still names a path the adapter saved on this host. Current
+ * turns may use that path; later turns resume a session whose native history
+ * would otherwise keep it.
+ */
+export function hasSavedAttachmentPath(body: string): boolean {
+	for (const match of body.matchAll(/\[file saved(?= · |\])/g)) {
+		const start = (match.index ?? 0) + match[0].length;
+		const lineEnd = findLineEnd(body, start);
+		const closing = findUnescapedClosingBracket(body, start, lineEnd);
+		const details = body.slice(start, closing < 0 ? lineEnd : closing);
+		const fields = details
+			.split(ATTACHMENT_FIELD_SEPARATOR)
+			.map((field) => field.trim())
+			.filter((field) => field.length > 0);
+		if (fields.some((field) => field.startsWith("/"))) return true;
+	}
+	return false;
+}
+
 export function redactHistoricalAttachments(body: string): string {
 	const output: string[] = [];
 	let cursor = 0;

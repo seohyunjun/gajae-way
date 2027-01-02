@@ -20,6 +20,7 @@
  * (`KEV_SHADOW_URL`). With the model unreachable both gates fail open: a
  * missing verdict never silences anyone.
  */
+import { redactHistoricalAttachments } from "../server/attachment-scope";
 import { judgeKevShadow, type KevShadowInput, kevShadowEnabled, probeGate } from "./kev-shadow";
 
 const MODE_ENV = "KEV_GATE_MODE";
@@ -81,7 +82,9 @@ export async function preTurnSkip(input: KevShadowInput): Promise<boolean> {
 }
 
 export function renderDraftState(message: string, draft: string): string {
-	return `PLACE: group channel\n\nMESSAGE (from a person in the channel):\n${message.replace(/\s+/g, " ").slice(0, 1000)}\n\nREPLY DRAFT (what the assistant is about to post in reply):\n${draft.replace(/\s+/g, " ").slice(0, 1000)}`;
+	const messageText = redactHistoricalAttachments(message);
+	const draftText = redactHistoricalAttachments(draft);
+	return `PLACE: group channel\n\nMESSAGE (from a person in the channel):\n${messageText.replace(/\s+/g, " ").slice(0, 1000)}\n\nREPLY DRAFT (what the assistant is about to post in reply):\n${draftText.replace(/\s+/g, " ").slice(0, 1000)}`;
 }
 
 /** Mean of the two questions; the model's `yes` for "this responds". */
