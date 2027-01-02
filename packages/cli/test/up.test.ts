@@ -522,7 +522,8 @@ describe("gajaeway up", () => {
 		for (const name of ["gajaeway-gateway", "gajaeway-slack"]) {
 			await writeFile(join(binDir, name), "#!/bin/sh\n", { mode: 0o755 });
 		}
-		const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: "/nonexistent-home" };
+		// As when a persona runs `up`: stopping that turn must not end these services.
+		const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: "/nonexistent-home", GAJAEWAY_TURN_PROCESS: "turn" };
 		const spawned: UpSpawnSpec[] = [];
 		let nextPid = 91_000;
 		let probes = 0;
@@ -552,6 +553,7 @@ describe("gajaeway up", () => {
 			expect(spec.env.PATH).toBe(expectedPath);
 			expect(spec.env.GAJAEWAY_HOME).toBe(home);
 			expect(typeof spec.env.GAJAEWAY_UP_LAUNCH).toBe("string");
+			expect(spec.env.GAJAEWAY_TURN_PROCESS).toBeUndefined();
 		}
 		expect(env.PATH).toBe("/usr/bin:/bin");
 	});

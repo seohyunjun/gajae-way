@@ -194,3 +194,10 @@ export function resolveGjcProfileForCliEngine(engine: CliEngine, definition: unk
 		error: `profile default model selector does not name a model the ${engine} engine serves (expected ${providerPrefixes[0]}<model>)`,
 	};
 }
+
+/**
+ * Names the turn a process belongs to, inherited by everything the turn starts, so
+ * `/stop` can end all of it. A service that must outlive the turn is started without it.
+ * Deliberately not named `*TOKEN*`: Codex can filter such names out of the commands it runs.
+ */
+export const TURN_PROCESS_ENV = "GAJAEWAY_TURN_PROCESS";

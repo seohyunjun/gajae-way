@@ -203,6 +203,7 @@ export {
 	type RuntimeEngine,
 	resolveGjcProfileForCliEngine,
 	stripCliProviderPrefix,
+	TURN_PROCESS_ENV,
 	verifyCliEngineExecutable,
 } from "./cli-engines";
 export * from "./config-schema";

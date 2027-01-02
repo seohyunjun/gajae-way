@@ -1532,18 +1532,55 @@ export class InboxGroup {
 		return [...messageIds];
 	}
 
-	discardBefore(tx: WriteTx, originKey: string, floorAt: string): string[] {
-		const ids = this.#db
+	/** Messages from the chat still waiting for a turn, oldest first. */
+	pendingPlatform(originKey: string): InboundMessageRow[] {
+		return this.#db
 			.prepare(
-				`SELECT message_id FROM inbound_messages WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND received_at <= ? AND ${REPLAYABLE_INBOUND}`,
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
 			)
-			.all(originKey, floorAt)
+			.all(originKey) as InboundMessageRow[];
+	}
+
+	/** Queued usage-limit resumes (`limitResumeMessageId`) that no turn has started on. */
+	queuedLimitResumes(originKey: string): string[] {
+		return this.#db
+			.prepare(
+				`SELECT message_id FROM inbound_messages WHERE origin_key = ? AND source = 'lane_report' AND message_id GLOB 'agent-run/*/limit-[0-9]*' AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND}`,
+			)
+			.all(originKey)
 			.map((row) => (row as { message_id: string }).message_id);
-		this.#db
-			.prepare(
-				`UPDATE inbound_messages SET state = 'done' WHERE origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND received_at <= ? AND ${REPLAYABLE_INBOUND}`,
-			)
-			.run(tx, originKey, floorAt);
+	}
+
+	discardQueuedLimitResumes(tx: WriteTx, originKey: string): string[] {
+		const ids = this.queuedLimitResumes(originKey);
+		const finish = this.#db.prepare("UPDATE inbound_messages SET state = 'done' WHERE message_id = ?");
+		for (const id of ids) finish.run(tx, id);
+		return ids;
+	}
+
+	discardBefore(tx: WriteTx, originKey: string, floorAt: string): string[] {
+		return this.#discardWaiting(tx, originKey, "received_at <= ?", floorAt);
+	}
+
+	/** The newest stored message. Rows are numbered as they are stored, so this separates messages that share a timestamp. */
+	latestRow(): number {
+		return (
+			(this.#db.prepare("SELECT max(rowid) AS latest FROM inbound_messages").get() as { latest: number | null })
+				.latest ?? 0
+		);
+	}
+
+	discardThroughRow(tx: WriteTx, originKey: string, row: number): string[] {
+		return this.#discardWaiting(tx, originKey, "rowid <= ?", row);
+	}
+
+	#discardWaiting(tx: WriteTx, originKey: string, bound: string, value: string | number): string[] {
+		const waiting = `origin_key = ? AND source = 'platform' AND state = 'pending' AND turn_state IS NULL AND ${bound} AND ${REPLAYABLE_INBOUND}`;
+		const ids = this.#db
+			.prepare(`SELECT message_id FROM inbound_messages WHERE ${waiting}`)
+			.all(originKey, value)
+			.map((row) => (row as { message_id: string }).message_id);
+		this.#db.prepare(`UPDATE inbound_messages SET state = 'done' WHERE ${waiting}`).run(tx, originKey, value);
 		return ids;
 	}
 

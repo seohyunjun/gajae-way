@@ -1216,6 +1216,27 @@ test("launchRestartStack queues a detached worker and preserves the home", async
 		expect(queued.receipt.state).toBe("queued");
 		expect(queued.receipt.trigger).toBe("manual");
 		expect(queued.supervisorPid).toBeGreaterThan(0);
+		// Asked for by a persona: stopping that turn must not end the restart.
+		const seen = join(home, "turn-mark");
+		await launchRestartStack({
+			home,
+			platform: "darwin",
+			env: { ...process.env, GAJAEWAY_TURN_PROCESS: "turn" },
+			worker: [
+				process.execPath,
+				"-e",
+				`require("fs").writeFileSync(${JSON.stringify(seen)}, process.env.GAJAEWAY_TURN_PROCESS ?? "none")`,
+			],
+		});
+		const deadline = Date.now() + 5_000;
+		while (
+			Date.now() < deadline &&
+			!(await Bun.file(seen)
+				.text()
+				.catch(() => ""))
+		)
+			await Bun.sleep(20);
+		expect(await Bun.file(seen).text()).toBe("none");
 		const update = await launchRestartStack({
 			home,
 			platform: "darwin",

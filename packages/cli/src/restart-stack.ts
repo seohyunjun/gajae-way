@@ -14,7 +14,7 @@ import {
 	leaseHeld,
 	readLeaseOwner,
 } from "@gajae-gateway/home";
-import { type CycleGateObservation, ProtocolError } from "@gajae-gateway/protocol";
+import { type CycleGateObservation, ProtocolError, TURN_PROCESS_ENV } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 
 import { flipGjcPin } from "./gjc-install";
@@ -2096,6 +2096,8 @@ export async function launchRestartStack(
 				...(options.gjcVersionToPinAfterBrokerRestart === undefined
 					? {}
 					: { GAJAEWAY_GJC_VERSION_TO_PIN: options.gjcVersionToPinAfterBrokerRestart }),
+				// The restart outlives the turn that asked for it.
+				[TURN_PROCESS_ENV]: undefined,
 			},
 		};
 		let child: Bun.Subprocess;

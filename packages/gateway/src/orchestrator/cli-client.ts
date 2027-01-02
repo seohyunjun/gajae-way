@@ -293,6 +293,10 @@ export class CliClient implements RuntimeBrokerClient {
 		return this.#generation;
 	}
 
+	get isStopped(): boolean {
+		return this.#stopped;
+	}
+
 	get isAvailable(): boolean {
 		return this.#available && !this.#stopped;
 	}

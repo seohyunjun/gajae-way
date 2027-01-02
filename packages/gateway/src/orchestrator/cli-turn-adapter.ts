@@ -38,6 +38,8 @@ export interface CliTurnAdapter {
 	resolveModel(selection: GjcModelSelection | undefined): { readonly model?: string; readonly effort?: string };
 	/** Recognizes this engine's turn command line when a persisted operation carries no producer token. */
 	isTurnCommand(command: string): boolean;
+	/** Recognizes a server that every turn of this engine shares, which no single turn may end. */
+	readonly isSharedServer?: (command: string) => boolean;
 	/** How to have a conversation compacted; absent when the CLI only compacts on its own. */
 	readonly compaction?: {
 		/** Sent as an ordinary prompt of the conversation. */

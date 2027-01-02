@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { openProcessOwnershipHandle, type ProcessOwnershipHandle, tryLockFile } from "@gajae-gateway/home";
+import { TURN_PROCESS_ENV } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import {
 	effectiveGatewaySocketPath,
@@ -1261,6 +1262,8 @@ export async function runUp(args: readonly string[] | UpOptions, maybeOptions?: 
 			GAJAEWAY_HOME: home,
 			...(installedBinDir !== undefined ? { PATH: prependPathDir(env.PATH, installedBinDir) } : {}),
 		};
+		// The services outlive a turn that runs `up`, so stopping that turn must not end them.
+		delete childEnv[TURN_PROCESS_ENV];
 		// Never propagate a project-dotenv selector to the processes `up` launches.
 		if (env.GAJAEWAY_BIN_DIR?.trim() && projectDotenvDeclares(cwd, env, ["GAJAEWAY_BIN_DIR"]) !== undefined)
 			delete childEnv.GAJAEWAY_BIN_DIR;

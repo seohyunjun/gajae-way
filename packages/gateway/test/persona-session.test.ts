@@ -104,7 +104,12 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
 	expect(predicate(), message).toBe(true);
 }
 
-function enqueue(messageId: string, body: string, source: "platform" | "lane_report" = "platform"): void {
+function enqueue(
+	messageId: string,
+	body: string,
+	source: "platform" | "lane_report" = "platform",
+	receivedAt?: string,
+): void {
 	const accepted = database?.transaction((tx) =>
 		database?.inbox.enqueue(tx, {
 			messageId,
@@ -112,6 +117,7 @@ function enqueue(messageId: string, body: string, source: "platform" | "lane_rep
 			originRefJson: JSON.stringify(ORIGIN),
 			body,
 			source,
+			...(receivedAt ? { receivedAt } : {}),
 		}),
 	);
 	expect(accepted).toBe(true);
@@ -154,6 +160,7 @@ async function harness(
 		setTimeout?: (work: () => void, delayMs: number) => unknown;
 		clearTimeout?: (timer: unknown) => void;
 		now?: () => number;
+		resumeAfterLimit?: boolean;
 		onBindHold?: ConstructorParameters<typeof PersonaSessionManager>[0]["onBindHold"];
 	} = {},
 ) {
@@ -9996,4 +10003,81 @@ test("a recovered legacy active turn holds steering until its principal can be r
 	await eventually(() => port.sends.length === 2, "follow-up was not dispatched after principal refresh");
 	expect(port.steers).toHaveLength(0);
 	expect(port.sends[1]!.text).toContain("follow up while active");
+});
+
+test("/stop drops a message whose launch failed, but not one sent after the /stop", async () => {
+	const port = new ScriptedSessionPort();
+	let binding = false;
+	const gate = Promise.withResolvers<void>();
+	port.bind = async () => {
+		binding = true;
+		await gate.promise;
+		throw new Error("host did not start");
+	};
+	Object.assign(port, { stopTurn: async () => "not_running" });
+	await harness(port);
+	enqueue("before", "stop this");
+	const admitted = manager!.notifyInbound(KEY);
+	await eventually(() => binding, "bind did not start");
+	const stopped = manager!.stopTurn(KEY);
+	// Stored after the /stop, whatever its clock says.
+	enqueue("after", "do this instead", "platform", "2020-01-01T00:00:00.000Z");
+	gate.resolve();
+	await admitted;
+	expect(await stopped).toBe("dropped");
+	expect(database!.inbox.pendingRows().map((row) => row.message_id)).toEqual(["after"]);
+});
+
+test("a launch that fails just before /stop is not sent again", async () => {
+	const port = new ScriptedSessionPort();
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) });
+	Object.assign(port, {
+		stopTurn: async ({ opRef }: { opRef: string }) => {
+			port.fail(opRef, "connection reset", { code: "internal", outcome: REPEATABLE_SUBMISSION });
+			return "not_running";
+		},
+	});
+	enqueue("stopped", "work");
+	await manager!.notifyInbound(KEY);
+	expect(await manager!.stopTurn(KEY)).toBe("not_running");
+	await eventually(() => manager!.state(KEY) === "idle", "stopped turn did not settle");
+	await Bun.sleep(30);
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toHaveLength(1);
+});
+
+const RESUME_ID = "agent-run/session-1/limit-1-gw-p-limited";
+
+test("a queued limit resume is dropped once the option is off", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port);
+	enqueue(RESUME_ID, "continue", "lane_report");
+	await manager!.notifyInbound(KEY);
+	expect(port.sends).toHaveLength(0);
+	expect(database!.inbox.pendingRows()).toHaveLength(0);
+});
+
+test("a message that arrives while a limit resume is prepared replaces it", async () => {
+	const port = new ScriptedSessionPort();
+	const released: string[] = [];
+	const gate = Promise.withResolvers<void>();
+	let preparing = false;
+	await harness(port, { released: (opRef) => released.push(opRef) }, undefined, { resumeAfterLimit: true });
+	const attachTail = port.attachTail.bind(port);
+	port.attachTail = async (input) => {
+		preparing = true;
+		await gate.promise;
+		return await attachTail(input);
+	};
+	enqueue(RESUME_ID, "continue", "lane_report");
+	const resumed = manager!.notifyInbound(KEY);
+	await eventually(() => preparing, "the resume was not prepared");
+	enqueue("human", "do this instead");
+	const arrived = manager!.notifyInbound(KEY);
+	gate.resolve();
+	await Promise.all([resumed, arrived]);
+	expect(port.sends.map((send) => send.text)).toEqual(["do this instead"]);
+	expect(released).toHaveLength(1);
+	expect(database!.inbox.queuedLimitResumes(KEY)).toEqual([]);
 });

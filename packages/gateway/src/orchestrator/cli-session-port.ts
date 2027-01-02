@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { homeLayout, openProcessOwnershipHandle } from "@gajae-gateway/home";
-import { CLI_ENGINES, type CliEngine, type PromptImage } from "@gajae-gateway/protocol";
+import { CLI_ENGINES, type CliEngine, type PromptImage, TURN_PROCESS_ENV } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
 	type BrokerSession,
@@ -12,6 +12,7 @@ import {
 	type PromptStatusBody,
 	type SendReceipt,
 	type StatusReport,
+	type UsageLimit,
 } from "@gajae-gateway/subsession";
 import { type GjcModelSelection, type GjcServiceTier, isServiceTierSupportedByEngine } from "../config";
 import { installLaneGuard } from "../guard/gh-guard";
@@ -52,7 +53,9 @@ import {
 	type SessionSendInput,
 	type SessionSteerInput,
 	SessionTerminalError,
+	type StopTurnOutcome,
 	type TerminateHostOutcome,
+	TURN_STOPPED_CODE,
 	type WorkerOutputInput,
 	type WorkerOutputResult,
 } from "./session-port";
@@ -65,6 +68,7 @@ import type {
 	TailHandle,
 	TurnCorrelation,
 } from "./tail-runner";
+import { TurnProcesses } from "./turn-processes";
 
 export type CliProducerEnvValue =
 	| { readonly outcome: "found"; readonly value: string }
@@ -170,6 +174,11 @@ interface CliOperationRecord {
 	errorCode?: string;
 	errorMessage?: string;
 	errorPhase?: string;
+	/** A person stopped this turn: however its process ends short of a reply, that is why. */
+	stopRequested?: boolean;
+	/** After a stop: every process of the turn is confirmed gone, so none can appear again. */
+	processesEnded?: boolean;
+	usageLimit?: UsageLimit;
 	contextUsage?: SessionContextUsage;
 	readonly completion: Promise<void>;
 	resolveCompletion: () => void;
@@ -191,6 +200,8 @@ interface PersistedCliOperation {
 	readonly errorCode?: string;
 	readonly errorMessage?: string;
 	readonly errorPhase?: string;
+	readonly stopRequested?: boolean;
+	readonly usageLimit?: UsageLimit;
 	readonly contextUsage?: SessionContextUsage;
 	readonly terminationUnconfirmed?: boolean;
 }
@@ -626,7 +637,16 @@ function normalizeStatusReport(
 	opRef: string,
 ): StatusReport {
 	const terminal = record.status === "terminal_ok" || record.status === "failed";
-	const failedCode = `${engine}_turn_failed`;
+	// A killed child reports an exit code, a stream error or a cancelled launch,
+	// whichever it reached first. None of them may be retried or shown as a fault.
+	const failure =
+		record.status === "failed" && record.stopRequested === true
+			? { code: TURN_STOPPED_CODE, message: "stopped by request" }
+			: {
+					code: record.errorCode ?? `${engine}_turn_failed`,
+					message: record.errorMessage ?? `${engine} turn failed`,
+					phase: record.errorPhase,
+				};
 	const body: PromptStatusBody = {
 		status: record.status,
 		commandId: record.commandId,
@@ -640,16 +660,13 @@ function normalizeStatusReport(
 			? { outcome: { reason: record.stopReason ?? "end_turn" } }
 			: record.status === "failed"
 				? {
-						error: {
-							code: record.errorCode ?? failedCode,
-							message: record.errorMessage ?? `${engine} turn failed`,
-						},
+						error: { code: failure.code, message: failure.message },
 						outcome: {
 							kind: "error",
-							reason: record.errorCode ?? failedCode,
-							code: record.errorCode ?? failedCode,
-							message: record.errorMessage ?? `${engine} turn failed`,
-							...(record.errorPhase === undefined ? {} : { phase: record.errorPhase }),
+							reason: failure.code,
+							code: failure.code,
+							message: failure.message,
+							...(failure.phase === undefined ? {} : { phase: failure.phase }),
 						},
 					}
 				: {}),
@@ -657,6 +674,10 @@ function normalizeStatusReport(
 	return {
 		operationRef: opRef,
 		status: body,
+		...(failure.code === TURN_STOPPED_CODE && record.submitted === false ? { neverSent: true } : {}),
+		...(record.status === "failed" && !record.stopRequested && record.usageLimit
+			? { usageLimit: record.usageLimit }
+			: {}),
 		summaryCompleted: terminal,
 	};
 }
@@ -849,6 +870,8 @@ export class CliSessionPort implements SessionPort {
 	/** Cancels accepted launches that are still waiting for a CLI pool slot. */
 	readonly #pendingLaunches = new Map<string, AbortController>();
 	readonly #producerFences = new Map<string, ProducerFence>();
+	/** Stopped turns whose processes are not confirmed gone, by producer token. */
+	readonly #stoppedProcesses = new Map<string, { readonly processes: TurnProcesses; ending?: Promise<boolean> }>();
 	readonly #activeTurns = new Map<string, ActiveTurnState>();
 	readonly #tails = new Map<string, Set<CliTailHandle>>();
 	readonly #residents = new Map<string, HostedProcess>();
@@ -1373,6 +1396,47 @@ export class CliSessionPort implements SessionPort {
 		// Refuse before any effect instead of falling back to an unconditional
 		// process kill.
 		return { aborted: false, conditionalUnsupported: true };
+	}
+
+	async stopTurn(input: {
+		readonly sessionId: string;
+		readonly repo: string;
+		readonly opRef: string;
+	}): Promise<StopTurnOutcome> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		await this.#awaitRecovery();
+		this.#database.bindings.assertOwnedSession(
+			input.sessionId,
+			resolve(input.repo || this.#workspace),
+			this.#authority,
+		);
+		const record = this.#operations.get(`${input.sessionId}:${input.opRef}`);
+		const running = () => record?.status === "accepted" || record?.status === "in_flight";
+		if (!record || !running()) return "not_running";
+		// Durable before the signal, so a gateway that dies in between still settles
+		// the turn as stopped instead of as an interruption. Without that record
+		// nothing is signalled and the caller reports the failure.
+		const previous = record.stopRequested;
+		record.stopRequested = true;
+		try {
+			this.#persistStop(record);
+		} catch (error) {
+			record.stopRequested = previous;
+			throw error;
+		}
+		// Before the signal: once the CLI is gone, its children no longer lead back to it.
+		await this.#processesOf(record.producerToken)?.processes.observe();
+		// The session runs one turn at a time, so its process is this turn's. The
+		// guard covers a turn that ended while recovery or ownership was checked.
+		const result = await this.terminateHost({
+			sessionId: input.sessionId,
+			repo: input.repo,
+			shouldTerminate: running,
+		});
+		if (result.outcome === "refused" || (result.outcome === "already_gone" && record.status === "terminal_ok"))
+			return "not_running";
+		const ended = await this.#endStoppedProcesses(record);
+		return result.outcome === "terminating" || !ended ? "stopping" : "stopped";
 	}
 
 	async setModel(input: {
@@ -1994,6 +2058,8 @@ export class CliSessionPort implements SessionPort {
 			...(persistedTerminal && record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
 			...(persistedTerminal && record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {}),
 			...(errorPhase === undefined ? {} : { errorPhase }),
+			...(record.stopRequested ? { stopRequested: true } : {}),
+			...(persistedTerminal && record.usageLimit ? { usageLimit: record.usageLimit } : {}),
 			...(persistedTerminal && record.contextUsage !== undefined ? { contextUsage: record.contextUsage } : {}),
 			...(unconfirmed && record.status === "terminal_ok" ? { terminationUnconfirmed: true } : {}),
 		};
@@ -2243,6 +2309,7 @@ export class CliSessionPort implements SessionPort {
 			errorCode: failure.code,
 			errorMessage: failure.message,
 			...(failure.phase === undefined ? {} : { errorPhase: failure.phase }),
+			...(record.stopRequested ? { stopRequested: true } : {}),
 			...(record.repo === undefined ? {} : { repo: record.repo }),
 			...(record.pid === undefined ? {} : { pid: record.pid }),
 			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
@@ -2295,7 +2362,7 @@ export class CliSessionPort implements SessionPort {
 				...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
 			};
 			const outcome = await this.#fenceProducer(record, fence);
-			if (outcome === "unresolved") {
+			if (outcome === "unresolved" || !(await this.#endStoppedProcesses(record))) {
 				this.#producerFences.set(key, fence);
 				unresolvedOpRefs.add(identity.opRef);
 			} else if (flaggedTerminal) {
@@ -2359,13 +2426,14 @@ export class CliSessionPort implements SessionPort {
 		}
 		if (fence.child) {
 			if (fence.childExited === true) {
+				if (!(await this.#endStoppedProcesses(record))) return "unresolved";
 				this.#completeProducerFenceResolution(key, fence, record);
 				return "terminated";
 			}
 			if (!this.#hasInjectedProcessControl) return "unresolved";
 		}
 		const outcome = await this.#fenceProducer(record, fence);
-		if (outcome === "unresolved") return "unresolved";
+		if (outcome === "unresolved" || !(await this.#endStoppedProcesses(record))) return "unresolved";
 		this.#completeProducerFenceResolution(key, fence, record);
 		return outcome;
 	}
@@ -2480,7 +2548,58 @@ export class CliSessionPort implements SessionPort {
 		if (this.#producerFences.get(key) !== fence) return;
 		fence.childExited = true;
 		const persisted = fence.metaKey === undefined ? undefined : this.#readPersistedOperationAtKey(fence.metaKey);
-		this.#completeProducerFenceResolution(key, fence, persisted);
+		// The CLI of a stopped turn is gone, but the rest of its processes may not be.
+		if (persisted?.stopRequested) void this.#settleProducerFence(key, fence).catch(() => {});
+		else this.#completeProducerFenceResolution(key, fence, persisted);
+	}
+
+	#processesOf(producerToken: string | undefined) {
+		if (producerToken === undefined) return undefined;
+		let stopped = this.#stoppedProcesses.get(producerToken);
+		if (!stopped) {
+			stopped = {
+				processes: new TurnProcesses(producerToken, {
+					isShared: (command) => this.#adapter.isSharedServer?.(command) === true,
+				}),
+			};
+			this.#stoppedProcesses.set(producerToken, stopped);
+		}
+		return stopped;
+	}
+
+	/** True once no process of a stopped turn is left. Turns that nobody stopped are not touched. */
+	async #endStoppedProcesses(
+		record: Pick<CliOperationRecord, "stopRequested" | "producerToken" | "processesEnded">,
+	): Promise<boolean> {
+		const { producerToken } = record;
+		const stopped = record.stopRequested && !record.processesEnded ? this.#processesOf(producerToken) : undefined;
+		if (!stopped || producerToken === undefined) return true;
+		stopped.ending ??= stopped.processes.end().finally(() => {
+			stopped.ending = undefined;
+		});
+		const ended = await stopped.ending;
+		if (ended) {
+			record.processesEnded = true;
+			this.#stoppedProcesses.delete(producerToken);
+		} else this.#log?.(`${this.#engine}_stopped_processes_alive`);
+		return ended;
+	}
+
+	/** Keeps the session closed to new turns until the stopped turn's last process is gone. */
+	#fenceStoppedProcesses(record: CliOperationRecord): void {
+		const metaKey = this.#operationMetaKey(record.sessionId, record.opRef);
+		record.terminationUnconfirmed = true;
+		this.#persistOp(record, { bestEffort: true });
+		if (this.#producerFences.has(metaKey) || record.pid === undefined) return;
+		this.#producerFences.set(metaKey, {
+			key: metaKey,
+			metaKey,
+			sessionId: record.sessionId,
+			opRef: record.opRef,
+			pid: record.pid,
+			startedAt: record.startedAt,
+			...(record.producerToken === undefined ? {} : { producerToken: record.producerToken }),
+		});
 	}
 
 	#sessionProducerFence(sessionId: string): ProducerFence | undefined {
@@ -2877,7 +2996,11 @@ export class CliSessionPort implements SessionPort {
 			try {
 				child = await this.#client.spawnTurn(this.#buildArgs({ conversationId, model, effort, staged: turn.staged }), {
 					cwd: record.repo,
-					env: { ...(turn.env?.env ?? {}), [this.#producerTokenEnv]: producerToken },
+					env: {
+						...(turn.env?.env ?? {}),
+						[this.#producerTokenEnv]: producerToken,
+						[TURN_PROCESS_ENV]: producerToken,
+					},
 					unsetEnv: turn.env?.unsetEnv,
 					priority: record.priority,
 					signal: launch.signal,
@@ -2963,6 +3086,12 @@ export class CliSessionPort implements SessionPort {
 				`${this.#engine}_turn_settle_failed session=${sessionId} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
 			);
 		} finally {
+			// The stop arrived while the turn was settling: fence first, so a crash from here on still finds the rest.
+			if (record.stopRequested && !record.processesEnded) {
+				this.#fenceStoppedProcesses(record);
+				await this.#endStoppedProcesses(record);
+				await this.#settleProducerFences(sessionId);
+			}
 			hosted.lastUsedAt = this.#now();
 			// A queued turn needs a slot: retire this now-idle process so its resident slot releases.
 			if (resident && !hosted.closed && (hosted.recycleAfterTurn || this.#client.hasQueuedWaiters))
@@ -2978,6 +3107,8 @@ export class CliSessionPort implements SessionPort {
 
 	async #settleRun(run: ActiveRun, end: RunEnd, child: CliSpawnedProcess, resident: boolean): Promise<void> {
 		const { record } = run;
+		// A stopped turn has not ended while a command it started still runs. Shutdown leaves the rest to recovery.
+		while (!(await this.#endStoppedProcesses(record)) && !this.#client.isStopped) await this.#sleep(BUSY_POLL_MS);
 		switch (end.kind) {
 			case "result":
 				if (!resident && end.processAlive) await this.#endProcess(record, child);
@@ -3043,6 +3174,7 @@ export class CliSessionPort implements SessionPort {
 						status: "failed",
 						errorCode: event.finishedReason ?? this.#code("turn_failed"),
 						errorMessage: event.error ?? `${this.#engine} turn ended with status ${event.status}`,
+						...(event.usageLimit ? { usageLimit: event.usageLimit } : {}),
 					}),
 		};
 		try {
@@ -3050,6 +3182,15 @@ export class CliSessionPort implements SessionPort {
 		} catch {
 			/* store may already be closed during shutdown */
 		}
+	}
+
+	/** Stores the stop durably or throws. A result held for a process that is still running stays in the row. */
+	#persistStop(record: CliOperationRecord): void {
+		const key = this.#operationMetaKey(record.sessionId, record.opRef);
+		const raw = this.#database.core.metaGet(key);
+		const stored = raw === undefined ? undefined : (JSON.parse(raw) as PersistedCliOperation);
+		const payload = stored?.terminationUnconfirmed === true ? stored : this.#operationPayload(record);
+		this.#database.core.metaSet(key, JSON.stringify({ ...payload, stopRequested: true }));
 	}
 
 	/** Adds the context size a CLI keeps outside its stream; a failed read leaves it unknown. */
@@ -3191,6 +3332,7 @@ export class CliSessionPort implements SessionPort {
 			record.status = "failed";
 			record.errorCode = event.finishedReason ?? this.#code("turn_failed");
 			record.errorMessage = event.error ?? `${this.#engine} turn ended with status ${event.status}`;
+			if (event.usageLimit) record.usageLimit = event.usageLimit;
 		}
 		this.#persistOp(record, { bestEffort: true });
 	}

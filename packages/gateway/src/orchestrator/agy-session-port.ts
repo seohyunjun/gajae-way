@@ -10,7 +10,7 @@ export interface AgySessionPortOptions extends Omit<CliSessionPortOptions, "adap
 }
 
 /** Launches Antigravity CLI turns with structured NDJSON on both stdin and stdout. */
-function agyTurnAdapter(config: AgyEngineConfig, serverMode: AgyClient["serverMode"]): CliTurnAdapter {
+export function agyTurnAdapter(config: AgyEngineConfig, serverMode: AgyClient["serverMode"]): CliTurnAdapter {
 	return {
 		engine: "agy",
 		transport: config.transport ?? "per-turn",
@@ -39,6 +39,7 @@ function agyTurnAdapter(config: AgyEngineConfig, serverMode: AgyClient["serverMo
 		resolveModel: (selection) => resolveAgyModelAndEffort(selection, config.effort),
 		isTurnCommand: (command) =>
 			command.includes("--input-format stream-json") && command.includes("--output-format stream-json"),
+		isSharedServer: (command) => /^(?:\S+ )?(?:\S*\/)?agy server(?! status)(?: |$)/.test(command),
 		// `agy conversations compact` only shrinks files on disk; the slash command shrinks the context.
 		...(config.disableSlashCommands === true
 			? {}
