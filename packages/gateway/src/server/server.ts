@@ -125,6 +125,7 @@ import { validateCliModelSelection } from "../orchestrator/cli-profiles";
 import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
+import { describeReset, describeWait } from "../orchestrator/limit-resume";
 import {
 	deterministicBindHoldDeliveryId,
 	type EscalationNoticeReceipt,
@@ -1241,6 +1242,7 @@ export async function sweepIdleSessions(
 	runtime: Pick<Runtime, "config" | "personaSessions">,
 	database: Pick<Store, "bindings">,
 	now: number = Date.now(),
+	keep: (originKey: string) => boolean = () => false,
 ): Promise<readonly string[]> {
 	const idleMs = runtime.config.sessions?.idleResetMs;
 	if (idleMs === undefined) return [];
@@ -1265,6 +1267,7 @@ export async function sweepIdleSessions(
 			continue;
 		}
 		if (runtime.personaSessions.state(key) === "turn-running") continue;
+		if (keep(key)) continue;
 		try {
 			await runtime.personaSessions.reset(key, JSON.stringify(origin));
 			console.error(`session_idle_reset origin=${key} epoch=${row.epoch} idleMs=${now - lastActivity}`);
@@ -1339,6 +1342,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const personaSessions = new PersonaSessionManager({
 		// A loopback request has no durable recipient once its socket context settles.
 		canDeliverLate: (key) => !key.startsWith("loopback/"),
+		resumeAfterLimit: options.config.engine === "claude" && options.config.claude?.resumeAfterLimit === true,
 		database: options.database,
 		port: sessionPort,
 		sweep,
@@ -1580,7 +1584,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		async () => {
 			await personaSessions.recover();
 			await personaSessions.sweepIdleHosts();
-			await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
+			await sweep.run(
+				async () =>
+					// The wait for a usage limit can outlast the idle window.
+					await sweepIdleSessions(runtime, options.database, Date.now(), (key) =>
+						runtime.personaSessions.limitResumePending(key),
+					),
+			);
 		},
 		() => console.info("reconcile_sweep_skipped subsystem=persona reason=in_flight"),
 	);
@@ -7229,6 +7239,7 @@ async function createInboundTurnLifecycle(
 		recoveredText,
 		forceFailureNotice,
 		priorTerminalPlanSealed,
+		resumesAtMs,
 		status,
 	}: PersonaFailureInput) => {
 		// The `/stop` reply already told the room; a failure notice would report a
@@ -7267,8 +7278,20 @@ async function createInboundTurnLifecycle(
 				// hard stall cutoff also sends this notice after interim speech: that
 				// speech did not answer the trigger.
 				const failureDeliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
-				const failureText = formatFailureChatNotice(error);
-				const repeated = runtime.delivery.repeatsFailureNotice(origin, failureText);
+				const waitUntilMs = resumesAtMs ?? status?.usageLimit?.resetsAtMs;
+				const failureText =
+					waitUntilMs === undefined
+						? formatFailureChatNotice(error)
+						: runtime.personaSessions.renderLocalizedNotice(
+								resumesAtMs === undefined ? "turn.limit.reached" : "turn.limit.resuming",
+								resumesAtMs === undefined
+									? { at: describeReset(waitUntilMs) }
+									: { wait: describeWait(waitUntilMs, Date.now()) },
+								row,
+								key,
+							);
+				// A scheduled resume is a promise, and the previous one may have been cancelled since.
+				const repeated = resumesAtMs === undefined && runtime.delivery.repeatsFailureNotice(origin, failureText);
 				const notice = repeated
 					? undefined
 					: runtime.delivery.prepareFailureNotice(turnId, origin, failureText, failureDeliveryId);
@@ -8289,10 +8312,11 @@ function ownerAuthoredOn(origin: OriginRef, config: GatewayConfig, carrier: unkn
  * `/reset`, or `/model` can mutate persistent session state.
  */
 
-const STOP_REPLIES: Readonly<Record<StopTurnOutcome | "unsupported" | "dropped", string>> = {
+const STOP_REPLIES: Readonly<Record<StopTurnOutcome | "unsupported" | "dropped" | "resume_cancelled", string>> = {
 	stopped: "Stopped. The session is kept, so your next message continues from here.",
 	stopping: "Stopping; the current step has not ended yet.",
 	dropped: "Stopped before it started. What was waiting is dropped and the session is kept.",
+	resume_cancelled: "Cancelled the automatic resume. The session is kept.",
 	not_running: "Nothing is running in this conversation.",
 	unsupported: "This engine cannot stop a running turn. Send /new to leave it behind and start a fresh session.",
 };

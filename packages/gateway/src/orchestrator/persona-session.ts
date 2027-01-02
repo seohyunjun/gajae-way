@@ -53,6 +53,16 @@ import type { WriteTx } from "../store/tx";
 import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold } from "./broker-liveness";
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
+import {
+	type LimitResume,
+	limitResumeAttempt,
+	limitResumeDueAt,
+	limitResumeKey,
+	limitResumeMessageId,
+	limitResumeOrigins,
+	MAX_LIMIT_RESUMES,
+	parseLimitResume,
+} from "./limit-resume";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
 import {
 	failureFingerprint,
@@ -1669,6 +1679,8 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 	readonly status?: StatusReport;
 	/** The gateway must show the cutoff notice even when an earlier interim was delivered. */
 	readonly forceFailureNotice?: boolean;
+	/** Set when the turn hit a usage limit and will be continued by itself at this time. */
+	readonly resumesAtMs?: number;
 	/**
 	 * The answer this turn wrote before it failed, read from the transcript
 	 * because no relay showed it (#210). A written reply must not die with the
@@ -1802,6 +1814,8 @@ export interface PersonaSessionManagerOptions {
 	readonly onBindHold?: (input: PersonaBindHoldInput) => void | Promise<void>;
 	/** Whether the transport can still address the recipient after settlement. */
 	readonly canDeliverLate?: (originKey: string) => boolean;
+	/** Continue a turn that hit Claude's 5-hour usage limit once it resets. Off by default. */
+	readonly resumeAfterLimit?: boolean;
 	/** Records a failed persona bind in the durable SLO journal. */
 	readonly onSloEvent?: (code: "persona_bind_failed", at: number) => void;
 	/** Readiness observers receive bind outcomes separately from the durable SLO event stream. */
@@ -1904,6 +1918,7 @@ export class PersonaSessionManager {
 	readonly #brokerLiveness: BrokerLivenessProbe | undefined;
 	readonly #onBindHold: PersonaSessionManagerOptions["onBindHold"];
 	readonly canDeliverLate: (originKey: string) => boolean;
+	readonly resumeAfterLimit: boolean;
 	readonly #escalationNoticeReceipt: PersonaSessionManagerOptions["escalationNoticeReceipt"];
 	readonly #onReverseRequest: PersonaSessionManagerOptions["onReverseRequest"];
 	readonly #onSloEvent: PersonaSessionManagerOptions["onSloEvent"];
@@ -2004,6 +2019,7 @@ export class PersonaSessionManager {
 		this.#brokerLiveness = options.brokerLiveness;
 		this.#onBindHold = options.onBindHold;
 		this.canDeliverLate = options.canDeliverLate ?? (() => true);
+		this.resumeAfterLimit = options.resumeAfterLimit === true;
 		this.#escalationNoticeReceipt = options.escalationNoticeReceipt;
 		this.#onReverseRequest = options.onReverseRequest;
 		this.#maxLiveHosts = positiveInteger(options.maxLiveHosts, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, "maxLiveHosts");
@@ -2520,12 +2536,21 @@ export class PersonaSessionManager {
 		);
 	}
 
+	/** True while this origin waits for a usage limit to reset; its session must be kept for that. */
+	limitResumePending(originKey: string): boolean {
+		return (
+			this.resumeAfterLimit &&
+			(this.#database.core.metaGet(limitResumeKey(originKey)) !== undefined ||
+				this.#database.inbox.queuedLimitResumes(originKey).length > 0)
+		);
+	}
+
 	/**
 	 * `/stop`: ends what this origin is running and keeps its session. The turn
 	 * settles through the ordinary failure path, which then dispatches whatever
 	 * was waiting behind it.
 	 */
-	async stopTurn(originKey: string): Promise<StopTurnOutcome | "unsupported" | "dropped"> {
+	async stopTurn(originKey: string): Promise<StopTurnOutcome | "unsupported" | "dropped" | "resume_cancelled"> {
 		if (this.#stopped) return "not_running";
 		if (!this.port.stopTurn) return "unsupported";
 		const actor = this.#actor(originKey);
@@ -2621,6 +2646,7 @@ export class PersonaSessionManager {
 			...pendingExitReceiptAckOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
 			...terminalTextLateOrigins(this.#database),
+			...limitResumeOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
 			...this.#database.inbox.pendingOrigins(),
 			...this.#database.inbox.heldSteerOrigins(),
@@ -3839,7 +3865,8 @@ class OriginActor {
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
 
-	async stopTurn(requestedAt: string): Promise<StopTurnOutcome | "dropped"> {
+	async stopTurn(requestedAt: string): Promise<StopTurnOutcome | "dropped" | "resume_cancelled"> {
+		const resumeCancelled = this.#cancelLimitResume("stop");
 		let outcome: StopTurnOutcome = "not_running";
 		// A turn `/new` retired can still be working, and it is just as much what the person means.
 		for (const bound of [this.#current, ...this.#retired.values()]) {
@@ -3856,7 +3883,9 @@ class OriginActor {
 			);
 			if (result === "stopping" || (result === "stopped" && outcome === "not_running")) outcome = result;
 		}
-		return outcome === "not_running" && !this.#current && (await this.#dropWaiting(requestedAt)) ? "dropped" : outcome;
+		if (outcome !== "not_running") return outcome;
+		if (!this.#current && (await this.#dropWaiting(requestedAt))) return "dropped";
+		return resumeCancelled ? "resume_cancelled" : outcome;
 	}
 
 	/**
@@ -3879,7 +3908,88 @@ class OriginActor {
 		return true;
 	}
 
+	/**
+	 * Records that a turn a usage limit cut off continues by itself, and when.
+	 * Only work a person asked for qualifies, or an earlier resume of it. Runs
+	 * before the turn settles, so a crash in between repeats it with the same result.
+	 */
+	#scheduleLimitResume(bound: BoundTurn, report: StatusReport): number | undefined {
+		const manager = this.#manager;
+		const dueAtMs = limitResumeDueAt(report.usageLimit, manager.now());
+		if (!manager.resumeAfterLimit || dueAtMs === undefined) return undefined;
+		// The limit may have ended the turn just before someone stopped it.
+		if (bound.stopRequested) return undefined;
+		if (bound.retired || this.#current !== bound || bound.epoch !== this.#epoch()) return undefined;
+		const trigger = manager.database.inbox.turnRow(bound.turn.opRef);
+		if (!trigger || !manager.canDeliverLate(this.originKey)) return undefined;
+		const resumes = limitResumeAttempt(trigger.message_id);
+		if (resumes >= MAX_LIMIT_RESUMES) return undefined;
+		if (resumes === 0 && !isHumanSteer(trigger)) return undefined;
+		const resume: LimitResume = {
+			originRefJson: trigger.origin_ref_json,
+			sessionId: bound.sessionId,
+			epoch: bound.epoch,
+			opRef: bound.turn.opRef,
+			attempt: resumes + 1,
+			dueAtMs,
+		};
+		manager.database.core.metaSet(limitResumeKey(this.originKey), JSON.stringify(resume));
+		manager.log(
+			`limit_resume_scheduled origin=${this.originKey} opRef=${resume.opRef} attempt=${resume.attempt}/${MAX_LIMIT_RESUMES} dueAt=${new Date(dueAtMs).toISOString()}`,
+		);
+		return dueAtMs;
+	}
+
+	/** Cancels a resume that is scheduled, or due and queued but not started. */
+	#cancelLimitResume(reason: string): boolean {
+		const { database } = this.#manager;
+		const key = limitResumeKey(this.originKey);
+		const scheduled = database.core.metaGet(key) !== undefined;
+		const queued = database.transaction((tx) => {
+			if (scheduled) database.core.metaDelete(key);
+			const ids = database.inbox.discardQueuedLimitResumes(tx, this.originKey);
+			for (const messageId of ids) clearSubmissionRetryMeta(database, this.originKey, messageId);
+			return ids;
+		});
+		if (!scheduled && queued.length === 0) return false;
+		this.#manager.log(`limit_resume_cancelled origin=${this.originKey} reason=${reason}`);
+		return true;
+	}
+
+	/** Turns a due resume into a queued follow-up turn of the same session. */
+	#queueDueLimitResume(): void {
+		const { database } = this.#manager;
+		const key = limitResumeKey(this.originKey);
+		const raw = database.core.metaGet(key);
+		if (raw === undefined) return;
+		const resume = parseLimitResume(raw);
+		if (!resume || !this.#manager.resumeAfterLimit) {
+			this.#cancelLimitResume(resume ? "disabled" : "invalid");
+			return;
+		}
+		if (this.#manager.now() < resume.dueAtMs || this.#manager.draining || this.#manager.restartDrainActive) return;
+		const binding = database.bindings.getSessionRecord(this.originKey);
+		if (binding?.sessionId !== resume.sessionId || binding.epoch !== resume.epoch) {
+			// The conversation this would continue is gone.
+			this.#cancelLimitResume("session_changed");
+			return;
+		}
+		database.transaction((tx) => {
+			database.core.metaDelete(key);
+			database.inbox.enqueue(tx, {
+				messageId: limitResumeMessageId(resume),
+				originKey: this.originKey,
+				originRefJson: resume.originRefJson,
+				body: this.#manager.renderLocalizedNotice("notice.limit_resume", undefined, undefined, this.originKey),
+				source: "lane_report",
+				receivedAt: new Date(this.#manager.now()).toISOString(),
+			});
+		});
+		this.#manager.log(`limit_resume_queued origin=${this.originKey} opRef=${resume.opRef} attempt=${resume.attempt}`);
+	}
+
 	async reset(originRefJson: string, floorAt: string, sweep?: SweepLimiter): Promise<void> {
+		this.#cancelLimitResume("reset");
 		await this.#closeObserver("reset");
 		const previous = this.#current;
 		// The binding being rotated away from. Read before bumpEpoch clears it: if
@@ -4088,7 +4198,10 @@ class OriginActor {
 				);
 			}
 		}
-		if (!this.#current) await this.#dispatchNext();
+		if (!this.#current) {
+			this.#queueDueLimitResume();
+			await this.#dispatchNext();
+		}
 	}
 
 	#quarantinedTurn(opRef: string): boolean {
@@ -5539,6 +5652,9 @@ class OriginActor {
 			return;
 		}
 		await this.#resolveStaleHolds();
+		// Before choosing the trigger: a due resume may be queued ahead of the new message.
+		if (this.#manager.database.inbox.pendingPlatform(this.originKey).some(isHumanSteer))
+			this.#cancelLimitResume("new_message");
 		let trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
 		if (trigger.source === "lane_report") {
@@ -8958,6 +9074,7 @@ class OriginActor {
 					(bound.stallHostTerminated ? stalledAnswer(this.#manager.database, owner) : undefined) ??
 					(await this.#recoverFailedTurnAnswer(bound));
 				if (!this.#stillTracked(bound)) return;
+				const resumesAtMs = this.#scheduleLimitResume(bound, report);
 				if (bound.lifecycle.onFailure) {
 					// A recovered answer is delivered through the terminal slot like
 					// onTerminal's plan; seal it before completing the trigger (#951).
@@ -8973,6 +9090,9 @@ class OriginActor {
 						error: failureError,
 						status: report,
 						...(recoveredText ? { recoveredText } : {}),
+						// Text written before the limit is not the answer.
+						...(report.usageLimit ? { forceFailureNotice: true } : {}),
+						...(resumesAtMs === undefined ? {} : { resumesAtMs }),
 						...(priorTerminalPlanSealed ? { priorTerminalPlanSealed: true } : {}),
 					});
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);

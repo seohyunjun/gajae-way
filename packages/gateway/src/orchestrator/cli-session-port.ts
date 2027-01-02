@@ -12,6 +12,7 @@ import {
 	type PromptStatusBody,
 	type SendReceipt,
 	type StatusReport,
+	type UsageLimit,
 } from "@gajae-gateway/subsession";
 import { type GjcModelSelection, type GjcServiceTier, isServiceTierSupportedByEngine } from "../config";
 import { installLaneGuard } from "../guard/gh-guard";
@@ -163,6 +164,7 @@ interface CliOperationRecord {
 	errorPhase?: string;
 	/** A person stopped this turn: however its process ends short of a reply, that is why. */
 	stopRequested?: boolean;
+	usageLimit?: UsageLimit;
 	contextUsage?: SessionContextUsage;
 	/** Estimated content bytes for the first context sample after a compaction. */
 	turnAddedBytes?: TurnAddedBytes;
@@ -187,6 +189,7 @@ interface PersistedCliOperation {
 	readonly errorMessage?: string;
 	readonly errorPhase?: string;
 	readonly stopRequested?: boolean;
+	readonly usageLimit?: UsageLimit;
 	readonly contextUsage?: SessionContextUsage;
 	readonly terminationUnconfirmed?: boolean;
 }
@@ -683,6 +686,9 @@ function normalizeStatusReport(
 		operationRef: opRef,
 		status: body,
 		...(failure.code === TURN_STOPPED_CODE && record.submitted === false ? { neverSent: true } : {}),
+		...(record.status === "failed" && !record.stopRequested && record.usageLimit
+			? { usageLimit: record.usageLimit }
+			: {}),
 		summaryCompleted: terminal,
 	};
 }
@@ -2041,6 +2047,7 @@ export class CliSessionPort implements SessionPort {
 			...(persistedTerminal && record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {}),
 			...(errorPhase === undefined ? {} : { errorPhase }),
 			...(record.stopRequested ? { stopRequested: true } : {}),
+			...(persistedTerminal && record.usageLimit ? { usageLimit: record.usageLimit } : {}),
 			...(persistedTerminal && record.contextUsage !== undefined ? { contextUsage: record.contextUsage } : {}),
 			...(unconfirmed && record.status === "terminal_ok" ? { terminationUnconfirmed: true } : {}),
 		};
@@ -3593,6 +3600,7 @@ export class CliSessionPort implements SessionPort {
 			record.status = "failed";
 			record.errorCode = event.finishedReason ?? this.#code("turn_failed");
 			record.errorMessage = event.error ?? `${this.#engine} turn ended with status ${event.status}`;
+			if (event.usageLimit) record.usageLimit = event.usageLimit;
 		}
 		this.#persistOp(record, { bestEffort: true });
 	}
