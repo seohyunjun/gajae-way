@@ -568,6 +568,16 @@ Slack and Discord additionally bound pre-admission image work across all convers
 
 Slack image downloads manually follow only a bounded redirect from `files.slack.com` to `files-edge.slack.com`. The bearer token is sent only to `files.slack.com`, never to the redirected host. HTML responses and every other redirect host are rejected.
 
+### Other files in Slack
+
+Set `"inboundFiles": true` in `adapter-slack.json` to let the persona open attachments that are not native images, such as PDFs, spreadsheets, archives, logs, and GIF/WebP images. The adapter saves each one under `$GAJAEWAY_HOME/adapters/slack/inbound-files/<file id>/` and adds its absolute path to the message. It is off by default because it writes files chosen by chat participants to the host. The bot needs the `files:read` scope.
+
+- Nothing is downloaded until the gateway confirms that it would answer the message.
+- Up to ten files per message and 50 MB per file are accepted, with 60 seconds for the whole message. At most two messages download at once and eight start in a rolling 60-second window, counted separately from images.
+- A file that cannot be saved is named with the reason, and the message is still answered.
+- Files are readable only by the gateway user. They are removed within a day after they turn seven days old, or sooner (oldest first) when the directory exceeds 1 GB.
+- Files added by a message edit are not saved.
+
 When a Telegram file download or gateway request fails transiently, the adapter retries the same update before advancing the polling offset. A terminal gateway `invalid_params` rejection instead persists sanitized rejection evidence together with the update cursor and advances past that update, so one invalid message cannot block other chats or reactions.
 
 ### 5. Start the gateway

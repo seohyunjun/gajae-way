@@ -9,6 +9,7 @@
 - **cli,relay**: Give new Slack apps and Discord invites the permissions of a human teammate by default, such as joining and creating channels, starting threads, pinning, and inviting people, without workspace or server administration. Existing Slack apps need a manifest update and reinstall, and existing Discord bots need the new invite link
 - **gateway,slack,discord,telegram**: Add `/stop` to end the running turn and keep the session, for the `claude`, `codex`, and `agy` engines. Existing Slack apps need a manifest update for the slash command; `@bot /stop` works without it
 - **gateway**: Add opt-in `claude.resumeAfterLimit` to continue a conversation turn that hit Claude's 5-hour usage limit once it resets, and say when a Claude usage limit resets instead of asking to resend in a moment
+- **slack**: Add opt-in `inboundFiles` to save attachments other than PNG/JPEG images, up to 50 MB each, and give the persona their paths
 
 ### Fixes
 - **cli**: Include View Channel and Attach Files in the Discord invite link; the link requested voice activity detection instead of Attach Files
